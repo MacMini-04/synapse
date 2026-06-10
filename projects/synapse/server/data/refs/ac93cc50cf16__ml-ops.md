@@ -1,0 +1,1 @@
+Machine learning operations (MLOps) is the practice of deploying and maintaining machine learning models in production. It combines DevOps practices with ML model lifecycle management, including training pipelines, model versioning, A/B testing, and monitoring for drift.

@@ -136,6 +136,7 @@ export default function GraphPage() {
                 <span><i className="dot" style={{ background: '#c9d0d8', boxShadow: '0 0 0 1.5px #7a8290' }} /> neuron</span>
                 <span><i className="bar" style={{ borderColor: '#ffd96e', borderTopWidth: 3 }} /> bridge</span>
                 <span><i className="dot" style={{ background: '#ffd96e', boxShadow: '0 0 6px #ffd96e' }} /> librarian</span>
+                <span><i className="dot" style={{ background: '#ffffff', boxShadow: '0 0 8px #ffd96e' }} /> assembly</span>
               </>
             ) : (
               <>
@@ -145,6 +146,7 @@ export default function GraphPage() {
                 <span><i className="bar" style={{ borderColor: '#3dbaaa', borderTopStyle: 'dashed' }} /> tag</span>
                 <span><i className="bar" style={{ borderColor: '#6a7a5a' }} /> semantic</span>
                 <span><i className="bar" style={{ borderColor: '#d4a843', borderTopWidth: 3 }} /> learned</span>
+                <span><i className="dot" style={{ background: '#ffffff', boxShadow: '0 0 8px #ffd96e' }} /> index</span>
               </>
             )}
           </div>

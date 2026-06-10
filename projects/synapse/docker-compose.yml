@@ -1,0 +1,18 @@
+services:
+  synapse:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: synapse:latest
+    container_name: synapse
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/data
+      - ./config:/config
+    environment:
+      # Powers file ingestion (Claude Sonnet 4.6). Without it, recall/graph still
+      # work but uploads are disabled.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SYNAPSE_CONFIG: /config/config.yaml
+    restart: unless-stopped

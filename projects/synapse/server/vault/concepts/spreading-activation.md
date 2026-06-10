@@ -1,30 +1,14 @@
----
-title: Spreading Activation in Synapse
-tags: [spreading-activation, neural-network, recall, synapse]
-kind: note
----
+# Spreading Activation
 
-# Spreading Activation in Synapse
+Spreading activation is a neural network search mechanism where activation starts at seed nodes and propagates across weighted edges. It mimics how biological neural networks retrieve associative memories.
 
-Spreading activation is the core recall mechanism. Query → embed → seed neurons → propagate → ranked results.
+Parameters:
+- **Decay**: how much activation diminishes per hop
+- **Threshold**: minimum activation to fire a neuron
+- **Leak**: retention of existing activation between steps
+- **Seed count**: number of starting nodes selected via embedding similarity
 
-## Flow
-1. Embed the query using sentence-transformers
-2. Find top-k nearest note embeddings as seeds
-3. Activate seeds with initial energy
-4. Propagate across synapses (edges) with decay
-5. Collect activated neurons above threshold
-6. Rank by activation level and return
+Used in Synapse for information retrieval — query embeddings seed the network, and the firing trace determines which notes to return.
 
-## Edge Types
-- **link**: Explicit `[[note-id]]` references in markdown
-- **tag**: Shared tags between notes
-- **semantic**: Cosine similarity above threshold (0.78)
-
-## Parameters
-- `semantic_threshold`: 0.78 — minimum similarity for semantic edge
-- `semantic_top_k`: 6 — max semantic edges per note pair
-
-## Related
-- [[infra/synapse-neural-memory.md]] — System overview
-- [[concepts/hebbian-learning.md]] — Learning from recall traces
+[[concepts/neural-networks]] (biological inspiration)
+[[concepts/react]] (the dashboard visualizes firing traces)

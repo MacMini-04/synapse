@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +41,28 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
 
+# ------------------------------------------------------------------ helpers
+
+_DOWNLOAD_LINK_RE = re.compile(r"\[Download original\]\(/files/([^)]+)\)")
+_IMAGE_EXTS = frozenset([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"])
+
+
+def _extract_stored_name(content: str) -> str | None:
+    m = _DOWNLOAD_LINK_RE.search(content)
+    return m.group(1).strip() if m else None
+
+
+def _extract_original_name(title: str) -> str | None:
+    prefix = "Source: "
+    if title.startswith(prefix):
+        return title[len(prefix):].strip()
+    return None
+
+
+def _is_image(filename: str) -> bool:
+    return any(filename.lower().endswith(ext) for ext in _IMAGE_EXTS)
+
+
 WIKI_PARAM = Query(default="default", description="wiki (cluster) id")
 
 
@@ -67,33 +90,40 @@ def _librarian(request: Request):
     return getattr(request.app.state, "librarian", None)
 
 
-# ----------------------------------------------------------------- stats
-@router.get("/stats", response_model=StatsResponse)
-def get_stats(request: Request, wiki: str = WIKI_PARAM) -> StatsResponse:
-    conn = _ctx(request, wiki).repos.notes.conn
-    notes = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='note'").fetchone()["c"]
-    refs = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='reference'").fetchone()["c"]
-    edges = conn.execute("SELECT COUNT(*) AS c FROM edges").fetchone()["c"]
-    queries = conn.execute("SELECT COUNT(*) AS c FROM queries").fetchone()["c"]
-    return StatsResponse(notes=notes, references=refs, synapses=edges, recalls=queries)
-
-
-# ----------------------------------------------------------------- graph
-def _graph_payload(repos, *, id_prefix: str = "", wiki: str | None = None) -> tuple[list, list]:
+def _graph_payload(repos, *, id_prefix: str = "", wiki: str | None = None) -> tuple[list, list, list[str]]:
     g = build_graph(repos, use_cache=True)
-    nodes = [
-        GraphNode(
-            id=f"{id_prefix}{nid}",
-            label=g.nodes[nid].get("title") or g.nodes[nid].get("rel_path") or nid,
-            kind=g.nodes[nid].get("kind", "note"),
-            degree=g.degree(nid),
-            tags=list(g.nodes[nid].get("tags") or []),
-            wiki=wiki,
-            note_id=nid if id_prefix else None,
+    nodes: list[GraphNode] = []
+    ref_ids: list[str] = []
+    for nid in g.nodes:
+        kind = g.nodes[nid].get("kind", "note")
+        nodes.append(
+            GraphNode(
+                id=f"{id_prefix}{nid}",
+                label=g.nodes[nid].get("title") or g.nodes[nid].get("rel_path") or nid,
+                kind=kind,
+                degree=g.degree(nid),
+                tags=list(g.nodes[nid].get("tags") or []),
+                wiki=wiki,
+                note_id=nid if id_prefix else None,
+            )
         )
-        for nid in g.nodes
-    ]
-    edges = []
+        if kind == "reference":
+            ref_ids.append(nid)
+
+    # Enrich reference nodes with image_url by parsing the download link in content
+    for nid in ref_ids:
+        note = repos.notes.get(nid)
+        if note and note.content:
+            stored = _extract_stored_name(note.content)
+            original = _extract_original_name(note.title or "")
+            if stored and _is_image(original or stored):
+                for node in nodes:
+                    if node.id == f"{id_prefix}{nid}":
+                        node.image_url = f"/files/{stored}"
+                        node.source_ref = original or stored
+                        break
+
+    edges: list[GraphEdge] = []
     for src, dst, data in g.edges(data=True):
         types = data.get("types") or {}
         etype = max(types.items(), key=lambda kv: kv[1])[0] if types else "link"
@@ -103,7 +133,7 @@ def _graph_payload(repos, *, id_prefix: str = "", wiki: str | None = None) -> tu
                 weight=float(data.get("weight", 1.0)), type=etype,
             )
         )
-    return nodes, edges
+    return nodes, edges, ref_ids
 
 
 @router.get("/graph", response_model=GraphResponse)
@@ -111,22 +141,49 @@ def get_graph(request: Request, wiki: str = WIKI_PARAM) -> GraphResponse:
     if wiki == "__all__":
         reg = getattr(request.app.state, "registry", None)
         if reg is None:
-            nodes, edges = _graph_payload(_state(request).repos)
+            nodes, edges, refs = _graph_payload(_state(request).repos)
+            if refs:
+                nodes.append(GraphNode(id="__index__", label="Index", kind="index", degree=len(refs), tags=[]))
+                for ref in refs:
+                    edges.append(GraphEdge(source="__index__", target=ref, weight=0.5, type="index"))
             return GraphResponse(nodes=nodes, edges=edges)
-        all_nodes, all_edges = [], []
+        all_nodes: list[GraphNode] = []
+        all_edges: list[GraphEdge] = []
+        all_refs: list[str] = []
         for wid, ctx in reg.contexts.items():
-            nodes, edges = _graph_payload(ctx.repos, id_prefix=f"{wid}:", wiki=wid)
+            nodes, edges, refs = _graph_payload(ctx.repos, id_prefix=f"{wid}:", wiki=wid)
             all_nodes.extend(nodes)
             all_edges.extend(edges)
+            all_refs.extend(f"{wid}:{r}" for r in refs)
         node_ids = {n.id for n in all_nodes}
         for b in reg.meta.list_bridges():
             src, dst = f"{b.from_wiki}:{b.from_note}", f"{b.to_wiki}:{b.to_note}"
             if src in node_ids and dst in node_ids:
                 all_edges.append(GraphEdge(source=src, target=dst, weight=b.weight, type="bridge"))
+        if all_refs:
+            all_nodes.append(GraphNode(id="__index__", label="Assembly", kind="index", degree=len(all_refs), tags=[]))
+            for ref in all_refs:
+                all_edges.append(GraphEdge(source="__index__", target=ref, weight=0.5, type="index"))
         return GraphResponse(nodes=all_nodes, edges=all_edges)
     repos = _ctx(request, wiki).repos
-    nodes, edges = _graph_payload(repos)
+    nodes, edges, refs = _graph_payload(repos, wiki=wiki)
+    if refs:
+        label = f"{wiki} Index" if wiki and wiki != "default" else "Index"
+        nodes.append(GraphNode(id="__index__", label=label, kind="index", degree=len(refs), tags=[]))
+        for ref in refs:
+            edges.append(GraphEdge(source="__index__", target=ref, weight=0.5, type="index"))
     return GraphResponse(nodes=nodes, edges=edges)
+
+
+# ----------------------------------------------------------------- stats
+@router.get("/stats", response_model=StatsResponse)
+def get_stats(request: Request, wiki: str = WIKI_PARAM) -> StatsResponse:
+    conn = _ctx(request, wiki).repos.notes.conn
+    notes = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='note'").fetchone()["c"]
+    refs = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='reference'").fetchone()["c"]
+    edges = conn.execute("SELECT COUNT(*) AS c FROM edges").fetchone()["c"]
+    queries = conn.execute("SELECT COUNT(*) AS c FROM queries").fetchone()["c"]
+    return StatsResponse(notes=notes, references=refs, synapses=edges, recalls=queries)
 
 
 # ----------------------------------------------------------------- notes

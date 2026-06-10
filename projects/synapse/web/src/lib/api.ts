@@ -24,9 +24,11 @@ export type Kind = 'note' | 'reference';
 export type EdgeType = 'link' | 'tag' | 'semantic' | 'learned' | 'bridge';
 
 export interface GraphNode {
-  id: string; label: string; kind: Kind; degree: number; tags: string[];
+  id: string; label: string; kind: Kind | 'index'; degree: number; tags: string[];
   /** present in the merged (?wiki=__all__) graph */
   wiki?: string; note_id?: string;
+  source_ref?: string;
+  image_url?: string;
 }
 export interface GraphEdge { source: string; target: string; weight: number; type: EdgeType; }
 export interface GraphData { nodes: GraphNode[]; edges: GraphEdge[]; }

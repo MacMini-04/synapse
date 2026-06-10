@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import type { CSSProperties, MutableRefObject } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { OrbitControls, Html } from '@react-three/drei';
+import { OrbitControls, Html, Billboard, useTexture } from '@react-three/drei';
 import { EffectComposer, Bloom } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import type { GraphData, GraphNode, GraphEdge } from '../lib/api';
@@ -35,7 +35,11 @@ export interface GraphLayout { pos: Record<string, THREE.Vector3>; clusters: Clu
 // Constellation mode: every wiki gets its own fibonacci sphere on a ring.
 function buildLayout(data: GraphData, clustered: boolean): GraphLayout {
   if (!clustered) {
-    return { pos: fibonacciSphere(data.nodes, 22), clusters: [], sceneRadius: 22 };
+    const pos = fibonacciSphere(data.nodes, 22);
+    if (data.nodes.some((n) => n.id === '__index__')) {
+      pos['__index__'] = new THREE.Vector3(0, 0, 0);
+    }
+    return { pos, clusters: [], sceneRadius: 22 };
   }
   const groups = new Map<string, GraphNode[]>();
   for (const n of data.nodes) {
@@ -68,6 +72,9 @@ function buildLayout(data: GraphData, clustered: boolean): GraphLayout {
     clusters.push({ id: gid, center, radius: radii.get(gid)!, count: ns.length });
     gi += 1;
   });
+  if (data.nodes.some((n) => n.id === '__index__')) {
+    pos['__index__'] = new THREE.Vector3(0, 0, 0);
+  }
   return { pos, clusters, sceneRadius: ringR + maxR };
 }
 
@@ -86,6 +93,8 @@ const C = {
   semantic: new THREE.Color('#6a8a5a'),
   learned: new THREE.Color('#c8a850'),
   bridge: new THREE.Color('#ffd96e'),
+  index: new THREE.Color('#ffd96e'),
+  center: new THREE.Color('#ffffff'),
   dim: new THREE.Color('#101418'),
 };
 
@@ -95,6 +104,7 @@ function edgeColor(type: string) {
     case 'semantic': return C.semantic;
     case 'learned': return C.learned;
     case 'bridge': return C.bridge;
+    case 'index': return C.index;
     default: return C.link;
   }
 }
@@ -282,6 +292,7 @@ function GraphScene({
   /* ---- per-node base colors (wiki-tinted in constellation mode) */
   const baseColors = useMemo(
     () => data.nodes.map((n) => {
+      if (n.kind === 'index') return C.center;
       if (wikiColors && n.wiki && wikiColors[n.wiki]) {
         const c = new THREE.Color(wikiColors[n.wiki]);
         if (n.kind === 'reference') c.lerp(new THREE.Color('#ffffff'), 0.3);
@@ -479,28 +490,38 @@ function GraphScene({
       if (nextPulseRef.current <= 0) {
         nextPulseRef.current = time + 1.5 + Math.random() * 2;
       } else if (time >= nextPulseRef.current) {
-        const center = Math.floor(Math.random() * N);
-        pulseT0[center] = time;
-        const nbrs = topo.adj[center];
-        for (let k = 0; k < nbrs.length; k++) {
-          // propagating spike: neighbors fire ~120ms later, slightly ragged
-          pulseT0[nbrs[k]] = time + PULSE_NEIGHBOR_DELAY + Math.random() * 0.08;
+        let center = Math.floor(Math.random() * N);
+        let attempts = 0;
+        while (data.nodes[center]?.kind === 'index' && attempts < N) {
+          center = (center + 1) % N;
+          attempts++;
+        }
+        if (data.nodes[center]?.kind !== 'index') {
+          pulseT0[center] = time;
+          const nbrs = topo.adj[center];
+          for (let k = 0; k < nbrs.length; k++) {
+            // propagating spike: neighbors fire ~120ms later, slightly ragged
+            pulseT0[nbrs[k]] = time + PULSE_NEIGHBOR_DELAY + Math.random() * 0.08;
+          }
         }
         nextPulseRef.current = time + 3 + Math.random() * 2;
       }
     }
 
+    const indexIdx = topo.index.get('__index__');
+
     for (let i = 0; i < N; i++) {
       const n = data.nodes[i];
+      const isIndex = n.kind === 'index';
       const a = act[i];
       const isFired = firing && a > 0;
       const isHi = hovered === n.id || pinned === n.id;
-      const baseS = 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
+      const baseS = isIndex ? 2.5 : 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
 
       /* ---------- idle micro-pulse envelope ---------- */
       let p = 0;
       const t0 = pulseT0[i];
-      if (!firing && t0 >= 0) {
+      if (!firing && !isIndex && t0 >= 0) {
         const dt = time - t0;
         if (dt >= PULSE_LIFE) {
           pulseT0[i] = -1;
@@ -511,7 +532,9 @@ function GraphScene({
       pulseP[i] = p;
 
       /* ---------- node color ---------- */
-      if (isFired) {
+      if (isIndex) {
+        dummyColor.copy(C.center).lerp(C.gold, 0.35 + 0.15 * Math.sin(time * 1.5));
+      } else if (isFired) {
         dummyColor.copy(C.fire).lerp(C.gold, 1 - a);
       } else if (isHi) {
         dummyColor.copy(n.kind === 'reference' ? C.refBorder : C.fire);
@@ -545,7 +568,9 @@ function GraphScene({
 
       /* ---------- node scale + position ---------- */
       let s = baseS;
-      if (isFired) {
+      if (isIndex) {
+        s = baseS + Math.sin(time * 1.5) * 0.3;
+      } else if (isFired) {
         s = baseS + a * 0.35 + Math.sin(time * 8 + i) * 0.08 * a;
       } else if (!firing) {
         if (ghost[i] > 0) s *= 1 + 0.15 * ghost[i]; // ghost: slightly larger
@@ -563,7 +588,12 @@ function GraphScene({
         halo.position.copy(pos[n.id]);
         halo.quaternion.copy(camera.quaternion);
         const haloMat = halo.material as THREE.MeshBasicMaterial;
-        if (isFired) {
+        if (isIndex) {
+          const ringS = baseS * (1.6 + 0.2 * Math.sin(time * 2));
+          halo.scale.set(ringS, ringS, ringS);
+          haloMat.opacity = 0.45 + 0.15 * Math.sin(time * 2);
+          halo.visible = true;
+        } else if (isFired) {
           const ringS = baseS * (1.8 + a * 4 + Math.sin(time * 6 + i * 1.3) * 0.3);
           halo.scale.set(ringS, ringS, ringS);
           haloMat.opacity = 0.55;
@@ -670,8 +700,11 @@ function GraphScene({
     : undefined;
   const pinnedNode = pinned ? data.nodes[topo.index.get(pinned) ?? -1] : undefined;
 
+  const refsInGraph = useMemo(() => data.nodes.filter((n) => n.kind === 'reference'), [data.nodes]);
+
   return (
     <group ref={groupRef}>
+      <pointLight position={[0, 0, 0]} intensity={1.2} color="#ffd96e" distance={40} />
       <PointsField count={600} spread={Math.max(60, layout.sceneRadius * 2.7)} reducedMotion={reducedMotion} />
 
       {validEdges.length > 0 && (
@@ -716,6 +749,19 @@ function GraphScene({
         <sphereGeometry args={[1, 20, 20]} />
         <meshBasicMaterial />
       </instancedMesh>
+
+      {/* image thumbnails for uploaded pictures */}
+      {refsInGraph.filter((n) => n.image_url && pos[n.id]).map((n) => {
+        const baseScale = 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
+        return (
+          <FileImage
+            key={`img-${n.id}`}
+            url={n.image_url}
+            position={pos[n.id]}
+            baseScale={baseScale}
+          />
+        );
+      })}
 
       {/* librarian motes — one orbits each note being worked on */}
       {Array.from(focusIdx.keys()).map((i) => {
@@ -785,13 +831,40 @@ function GraphScene({
                   ×
                 </button>
               </div>
-              <div style={cardMetaStyle}>
-                {pinnedNode.kind} · {pinnedNode.degree} link{pinnedNode.degree === 1 ? '' : 's'}
-              </div>
-              {onSelect && (
-                <button style={cardOpenStyle} onClick={() => onSelect(pinnedNode.id)}>
-                  open ↗
-                </button>
+              {pinnedNode.kind === 'index' ? (
+                <>
+                  <div style={cardMetaStyle}>
+                    {refsInGraph.length} file{refsInGraph.length === 1 ? '' : 's'} in cluster
+                  </div>
+                  <div style={{ marginTop: 8, maxHeight: 160, overflowY: 'auto' }}>
+                    {refsInGraph.map((r) => (
+                      <div
+                        key={r.id}
+                        style={{
+                          padding: '3px 0',
+                          fontSize: 12,
+                          color: '#c9d0d8',
+                          cursor: 'pointer',
+                          borderBottom: '1px solid rgba(255,255,255,0.06)',
+                        }}
+                        onClick={() => onSelect?.(r.id)}
+                      >
+                        {r.label || r.id}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={cardMetaStyle}>
+                    {pinnedNode.kind} · {pinnedNode.degree} link{pinnedNode.degree === 1 ? '' : 's'}
+                  </div>
+                  {onSelect && (
+                    <button style={cardOpenStyle} onClick={() => onSelect(pinnedNode.id)}>
+                      open ↗
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -827,6 +900,25 @@ function LibrarianMote({ center }: { center: THREE.Vector3 }) {
         depthWrite={false}
       />
     </mesh>
+  );
+}
+
+/* --------------------------------------------------------------- file image */
+
+// Billboard thumbnail for image references.
+function FileImage({ url, position, baseScale }: { url: string; position: THREE.Vector3; baseScale: number }) {
+  const texture = useTexture(url);
+  const img = texture.image as HTMLImageElement | undefined;
+  const aspect = img ? img.width / img.height : 1;
+  const h = baseScale * 6;
+  const w = h * aspect;
+  return (
+    <Billboard position={[position.x, position.y + baseScale * 2.5, position.z]}>
+      <mesh>
+        <planeGeometry args={[w, h]} />
+        <meshBasicMaterial map={texture} transparent side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+    </Billboard>
   );
 }
 

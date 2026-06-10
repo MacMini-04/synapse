@@ -24,6 +24,9 @@ class GraphNode(BaseModel):
     # ``"{wiki}:{note_id}"`` to keep ids unique across clusters.
     wiki: Optional[str] = None
     note_id: Optional[str] = None
+    # Populated for reference nodes when the original file is an image.
+    source_ref: Optional[str] = None
+    image_url: Optional[str] = None
 
 
 class GraphEdge(BaseModel):
