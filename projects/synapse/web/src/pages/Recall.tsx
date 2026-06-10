@@ -1,0 +1,167 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import ReactMarkdown from 'react-markdown';
+import { API, RecallResponse } from '../lib/api';
+import SynapseGraph3D from '../components/SynapseGraph3D';
+import { GraphSkeleton, SkeletonLines } from '../components/Skeletons';
+import { timeAgo } from '../lib/time';
+
+function outcomeColor(o?: string) {
+  if (o === 'success') return 'var(--ok)';
+  if (o === 'partial') return 'var(--gold)';
+  if (o === 'failure') return 'var(--bad)';
+  return 'var(--muted)';
+}
+
+/** What the right column shows before any recall has been fired this session. */
+function IdlePanel() {
+  const { data: history } = useQuery({ queryKey: ['recalls'], queryFn: API.recalls });
+  if (history === undefined) return <SkeletonLines rows={3} />;
+  const last = history[0];
+  if (!last) {
+    return (
+      <div className="recall-idle">
+        <div className="last-q">The network is quiet.</div>
+        <p className="muted" style={{ margin: '6px 0 0' }}>
+          Ask it anything — activation will spread from seed neurons along the synapses,
+          and what fires together stays wired together.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="recall-idle">
+      <div className="flabel">last recall</div>
+      <div className="last-q">“{last.text}”</div>
+      <div className="mono muted" style={{ fontSize: 11, marginTop: 6 }}>
+        {timeAgo(last.created_at)}
+        {' · '}
+        <span style={{ color: outcomeColor(last.outcome) }}>{last.outcome || 'unjudged'}</span>
+      </div>
+      <p className="muted hint" style={{ margin: '12px 0 0', fontSize: 12 }}>
+        Pathways that fired before fire faster — ask again, or ask something new.
+      </p>
+    </div>
+  );
+}
+
+export default function RecallPage() {
+  const qc = useQueryClient();
+  const { data: graph } = useQuery({ queryKey: ['graph'], queryFn: () => API.graph() });
+  const [query, setQuery] = useState('');
+  const [res, setRes] = useState<RecallResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const timer = useRef<number | null>(null);
+
+  const steps = res?.trace?.length ?? 0;
+
+  async function run() {
+    if (!query.trim()) return;
+    setBusy(true);
+    setOutcome(null);
+    try {
+      const r = await API.recall(query.trim());
+      setRes(r);
+      setStep(Math.max(0, (r.trace?.length ?? 1) - 1));
+      qc.invalidateQueries({ queryKey: ['recalls'] });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!playing || steps === 0) return;
+    timer.current = window.setInterval(() => {
+      setStep((s) => {
+        if (s >= steps - 1) {
+          setPlaying(false);
+          return s;
+        }
+        return s + 1;
+      });
+    }, 700);
+    return () => { if (timer.current) window.clearInterval(timer.current); };
+  }, [playing, steps]);
+
+  /* bounds-checked: step can never index past the end of the trace */
+  const activations = useMemo(
+    () => (res && steps > 0 ? res.trace[Math.max(0, Math.min(step, res.trace.length - 1))] : {}),
+    [res, step, steps],
+  );
+
+  async function mark(o: string) {
+    if (!res) return;
+    await API.setOutcome(res.query_id, o);
+    setOutcome(o);
+    qc.invalidateQueries({ queryKey: ['recalls'] });
+  }
+
+  return (
+    <div className="row" style={{ height: '100%' }}>
+      <div className="grow col" style={{ minWidth: 0 }}>
+        <div className="card rise" style={{ animationDelay: '0.05s', flexShrink: 0 }}>
+          <div className="controls">
+            <input
+              placeholder="Describe what you need to recall…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && run()}
+            />
+            <button className="primary" onClick={run} disabled={busy}>{busy ? 'Firing…' : 'Recall'}</button>
+          </div>
+          {steps > 0 && (
+            <div className="controls" style={{ marginTop: 12 }}>
+              <button className="ghost" onClick={() => { setPlaying(false); setStep(0); }}>⏮</button>
+              <button className="ghost" onClick={() => setPlaying((p) => !p)}>{playing ? '⏸ pause' : '▶ play firing'}</button>
+              <input type="range" min={0} max={steps - 1} value={Math.min(step, steps - 1)} onChange={(e) => { setPlaying(false); setStep(Number(e.target.value)); }} style={{ flex: 1 }} />
+              <span className="muted mono">step {Math.min(step, steps - 1) + 1}/{steps}</span>
+            </div>
+          )}
+        </div>
+        {graph ? (
+          <div className="rise graph-stage" style={{ flex: 1, minHeight: 0, animationDelay: '0.15s' }}>
+            <SynapseGraph3D data={graph} activations={activations} />
+          </div>
+        ) : (
+          <div className="rise graph-stage" style={{ flex: 1, minHeight: 0, animationDelay: '0.15s' }}>
+            <GraphSkeleton label="waking the network…" />
+          </div>
+        )}
+      </div>
+
+      <div className="col side-col" style={{ width: 400, flexShrink: 0 }}>
+        <div className="card rise" style={{ animationDelay: '0.1s' }}>
+          <h3>Fired neurons</h3>
+          {!res && <IdlePanel />}
+          {res?.nodes.map((n) => (
+            <div className="hit" key={n.id}>
+              <div><span className="a">{n.activation.toFixed(3)}</span> &nbsp; {n.title || n.path}</div>
+              <div className="muted mono" style={{ fontSize: 11 }}>{n.kind} · first fired step {n.step}</div>
+              <div className="muted" style={{ fontSize: 12 }}>{n.snippet}</div>
+            </div>
+          ))}
+        </div>
+        {res && (
+          <div className="card rise" style={{ animationDelay: '0.2s' }}>
+            <h3>Was this useful?</h3>
+            <div className="controls">
+              <button onClick={() => mark('success')} disabled={outcome === 'success'}>👍 useful</button>
+              <button onClick={() => mark('partial')} disabled={outcome === 'partial'}>≈ partial</button>
+              <button onClick={() => mark('failure')} disabled={outcome === 'failure'}>👎 not</button>
+              {outcome && <span className="muted">recorded: {outcome}</span>}
+            </div>
+          </div>
+        )}
+        {res?.markdown && (
+          <div className="card rise" style={{ animationDelay: '0.3s' }}>
+            <h3>Assembled knowledge</h3>
+            <div className="markdown"><ReactMarkdown>{res.markdown}</ReactMarkdown></div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
