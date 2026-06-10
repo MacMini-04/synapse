@@ -95,27 +95,33 @@ class LibrarianBrain:
                 if getattr(block, "type", None) == "tool_use" and block.name == tool["name"]:
                     return dict(block.input)
             raise RuntimeError(f"no {tool['name']} tool_use block in LLM response")
+
+        # OpenAI-compatible servers (Ollama, LM Studio): small local models are
+        # unreliable with forced tool_choice (Ollama returns empty content), so
+        # ask for bare JSON and parse it out of the reply. Thinking models also
+        # need the full max_tokens budget or reasoning eats the whole response.
         import json as _json
 
         resp = self.client.chat.completions.create(
             model=self.model,
             max_tokens=self.max_tokens,
             messages=[
-                {"role": "system", "content": system},
+                {
+                    "role": "system",
+                    "content": system
+                    + " Reply with ONLY a JSON object matching this schema, no prose: "
+                    + _json.dumps(tool["input_schema"]),
+                },
                 {"role": "user", "content": user},
             ],
-            tools=[{
-                "type": "function",
-                "function": {
-                    "name": tool["name"],
-                    "description": tool["description"],
-                    "parameters": tool["input_schema"],
-                },
-            }],
-            tool_choice={"type": "function", "function": {"name": tool["name"]}},
         )
-        tc = resp.choices[0].message.tool_calls[0]
-        return _json.loads(tc.function.arguments)
+        msg = resp.choices[0].message
+        if getattr(msg, "tool_calls", None):
+            return _json.loads(msg.tool_calls[0].function.arguments)
+        m = re.search(r"\{.*\}", msg.content or "", re.DOTALL)
+        if not m:
+            raise RuntimeError("LLM returned no JSON object")
+        return _json.loads(m.group(0))
 
     def summarize(self, title: str, text: str) -> str:
         out = self._call(
@@ -164,7 +170,9 @@ def build_brain(cfg) -> Optional[LibrarianBrain]:
     except Exception as exc:  # noqa: BLE001
         log.warning("librarian brain disabled: %s", exc)
         return None
-    return LibrarianBrain(client, cfg.llm.model, provider=cfg.llm.provider)
+    return LibrarianBrain(
+        client, cfg.llm.model, provider=cfg.llm.provider, max_tokens=cfg.llm.max_tokens
+    )
 
 
 # -------------------------------------------------------------------- helpers

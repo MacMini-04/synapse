@@ -59,6 +59,37 @@ def test_queue_active_and_recent(env):
     assert env.queue.recent(window_seconds=-1.0) == []
 
 
+# -------------------------------------------------------------------- brain
+class _FakeOpenAIChat:
+    """Mimics an OpenAI-compat server that answers in plain content (no tool_calls)."""
+
+    def __init__(self, content):
+        self._content = content
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kwargs):
+        msg = SimpleNamespace(content=self._content, tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+
+def test_brain_openai_parses_bare_json_content():
+    from synapse.wikis.worker import LibrarianBrain
+
+    brain = LibrarianBrain(
+        _FakeOpenAIChat('thinking aloud… {"tags": ["x", "y"]} done'), "m", provider="ollama"
+    )
+    assert brain.suggest_tags("T", "body") == ["x", "y"]
+
+
+def test_brain_openai_no_json_raises():
+    from synapse.wikis.worker import LibrarianBrain
+
+    brain = LibrarianBrain(_FakeOpenAIChat("no json here"), "m", provider="ollama")
+    with pytest.raises(RuntimeError):
+        brain.suggest_tags("T", "body")
+
+
 # ------------------------------------------------------------------- worker
 class FakeBrain:
     def summarize(self, title, text):
