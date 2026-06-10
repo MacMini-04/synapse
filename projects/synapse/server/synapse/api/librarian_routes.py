@@ -1,0 +1,109 @@
+"""Agent librarian endpoints — HTTP polling model (TODO §6).
+
+Agents poll ``GET /api/librarian/tasks`` (which atomically claims the next
+pending task) and report back via ``POST /api/librarian/complete/{task_id}``.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
+
+from .auth import require_token
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/librarian", dependencies=[Depends(require_token)])
+
+
+def _queue(request: Request):
+    q = getattr(request.app.state, "librarian", None)
+    if q is None:
+        raise HTTPException(status_code=503, detail="librarian disabled")
+    return q
+
+
+class TaskCreateRequest(BaseModel):
+    wiki_id: str = "default"
+    task_type: str
+    payload: dict = {}
+
+
+class CompleteRequest(BaseModel):
+    result: Optional[dict] = None
+    error: Optional[str] = None
+
+
+@router.get("/tasks")
+def poll_task(
+    request: Request,
+    wiki: Optional[str] = Query(default=None, description="restrict to one wiki"),
+    agent: str = Query(default="anonymous", description="agent identifier"),
+    types: Optional[str] = Query(default=None, description="comma-separated task types"),
+) -> dict:
+    """Claim and return the next pending task (oldest first), or ``{"task": null}``."""
+    type_list = [t.strip() for t in types.split(",") if t.strip()] if types else None
+    task = _queue(request).claim_next(wiki_id=wiki, agent=agent, types=type_list)
+    return {"task": task}
+
+
+@router.post("/complete/{task_id}")
+def complete_task(request: Request, task_id: str, body: CompleteRequest) -> dict:
+    try:
+        return _queue(request).complete(task_id, result=body.result, error=body.error)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="task not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/tasks", status_code=201)
+def enqueue_task(request: Request, body: TaskCreateRequest) -> dict:
+    reg = getattr(request.app.state, "registry", None)
+    if reg is not None and body.wiki_id not in reg.contexts:
+        raise HTTPException(status_code=404, detail=f"wiki {body.wiki_id!r} not found")
+    try:
+        return _queue(request).enqueue(body.wiki_id, body.task_type, body.payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/activity")
+def activity(request: Request) -> dict:
+    """Live librarian work: per-wiki worker states + claimed/recent tasks."""
+    from ..wikis.librarian import task_note_ids
+
+    q = getattr(request.app.state, "librarian", None)
+    if q is None:
+        return {"workers": [], "active": [], "recent": []}
+    mgr = getattr(request.app.state, "librarian_manager", None)
+    active = [
+        {
+            "task_id": t["id"], "wiki_id": t["wiki_id"], "task_type": t["task_type"],
+            "agent": t["claimed_by"], "note_ids": task_note_ids(t),
+            "claimed_at": t["claimed_at"],
+        }
+        for t in q.active()
+    ]
+    recent = [
+        {
+            "task_id": t["id"], "wiki_id": t["wiki_id"], "task_type": t["task_type"],
+            "note_ids": task_note_ids(t), "status": t["status"],
+            "completed_at": t["completed_at"],
+        }
+        for t in q.recent()
+    ]
+    return {"workers": mgr.snapshot() if mgr else [], "active": active, "recent": recent}
+
+
+@router.get("/queue")
+def view_queue(
+    request: Request,
+    wiki: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+) -> dict:
+    q = _queue(request)
+    return {"tasks": q.list(wiki_id=wiki, limit=limit), "counts": q.counts(wiki_id=wiki)}
