@@ -1,0 +1,57 @@
+server:
+  host: 0.0.0.0
+  port: 8765
+  auth_token: "change-me-local-token"
+
+vault:
+  path: ./vault
+  refs_dir: ./data/refs
+  watch: true
+
+llm:
+  provider: anthropic
+  model: claude-sonnet-4-6
+  # api_key: ""        # falls back to $ANTHROPIC_API_KEY
+  max_tokens: 8000
+
+embeddings:
+  model: sentence-transformers/all-MiniLM-L6-v2
+  dimension: 384
+
+activation:
+  seed_count: 8
+  max_nodes: 200
+  steps: 5
+  decay: 0.6
+  threshold: 0.15
+  leak: 0.9
+
+learning:
+  hebbian_lr: 0.05
+  failure_penalty: 0.03
+  max_edge_weight: 3.0
+  min_edge_weight: 0.05
+
+edges:
+  semantic_threshold: 0.78
+  semantic_top_k: 6
+
+storage:
+  db_path: ./data/synapse.db
+
+wikis:
+  # Per-wiki data dirs (vault/, refs/, synapse.db) live under this root.
+  root: ./data/wikis
+  # Shared meta DB: wiki registry, cross-wiki bridges, librarian queue.
+  meta_db_path: ./data/meta.db
+  # Background sync cadence for wikis with a sync source (git / s3 / local).
+  sync_interval_seconds: 300
+
+librarian:
+  enabled: true
+  # Claimed tasks older than this are handed out again on the next poll.
+  claim_timeout_seconds: 600
+  # Built-in per-wiki librarian threads (summarize/tag via the LLM, link via embeddings).
+  workers_enabled: true
+  worker_poll_seconds: 4.0
+  worker_cooldown_seconds: 2.0
