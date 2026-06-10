@@ -34,7 +34,10 @@ function deriveActivity(
   const recent: Record<string, number> = {};
   const statusByWiki: Record<string, string> = {};
   let chip: string | null = null;
-  if (!activity) return { focus, recent, statusByWiki, chip };
+  // guard: a mid-deploy backend can answer with the SPA fallback (an HTML string)
+  if (!activity || !Array.isArray(activity.active) || !Array.isArray(activity.recent)) {
+    return { focus, recent, statusByWiki, chip };
+  }
   const toNode = (w: string, n: string) => (constellation ? `${w}:${n}` : n);
   for (const t of activity.active) {
     statusByWiki[t.wiki_id] = `${VERBS[t.task_type] || t.task_type}…`;
