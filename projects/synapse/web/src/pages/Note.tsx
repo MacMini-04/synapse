@@ -1,4 +1,4 @@
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { API, type NoteNeighbor } from '../lib/api';
 
@@ -98,8 +98,14 @@ function MarkdownBody({ text }: { text: string }) {
 
 export default function NotePage() {
   const { id } = useParams<{ id: string }>();
+  const [search] = useSearchParams();
+  const wikiParam = search.get('wiki') || undefined;
   const navigate = useNavigate();
-  const { data: note, isLoading } = useQuery({ queryKey: ['note', id], queryFn: () => API.note(id!), enabled: !!id });
+  const { data: note, isLoading } = useQuery({
+    queryKey: ['note', id, wikiParam],
+    queryFn: () => API.note(id!, wikiParam),
+    enabled: !!id,
+  });
 
   if (isLoading || !note) {
     return (
@@ -126,6 +132,9 @@ export default function NotePage() {
           <div className="mono muted" style={{ fontSize: 12 }}>{note.path}</div>
         </div>
         <div className="controls">
+          {wikiParam && (
+            <span className="pill" style={{ color: 'var(--teal)' }}>{wikiParam}</span>
+          )}
           {note.tags.map((t) => (
             <span className="pill" key={t}>#{t}</span>
           ))}

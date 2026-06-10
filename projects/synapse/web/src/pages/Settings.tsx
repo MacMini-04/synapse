@@ -299,6 +299,11 @@ function LibrarianCard({ token }: { token: string }) {
     queryFn: () => API.librarianQueue(wiki),
     refetchInterval: 6000,
   });
+  const { data: activity } = useQuery({
+    queryKey: ['librarian-activity'],
+    queryFn: API.librarianActivity,
+    refetchInterval: 4000,
+  });
   const counts = data?.counts;
   const tasks = data?.tasks?.slice(0, 6) ?? [];
 
@@ -328,6 +333,26 @@ function LibrarianCard({ token }: { token: string }) {
           </div>
         ))}
       </div>
+      {activity && activity.workers.length > 0 && (
+        <div style={{ marginTop: 12 }}>
+          <div className="mono muted" style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 6 }}>
+            librarians
+          </div>
+          {activity.workers.map((w) => (
+            <div key={w.wiki_id} className="row" style={{ alignItems: 'center', gap: 8, padding: '4px 0' }}>
+              <span style={{
+                width: 7, height: 7, borderRadius: '50%', flexShrink: 0,
+                background: w.state === 'working' ? 'var(--gold)' : 'var(--muted)',
+                boxShadow: w.state === 'working' ? '0 0 8px var(--gold)' : 'none',
+              }} />
+              <span className="mono" style={{ fontSize: 12 }}>{w.wiki_id}</span>
+              <span className="mono muted" style={{ fontSize: 11 }}>
+                {w.state === 'working' && w.task ? `${w.task.task_type}…` : 'idle'}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
       {tasks.length > 0 && (
         <div style={{ marginTop: 14 }}>
           {tasks.map((t) => (
