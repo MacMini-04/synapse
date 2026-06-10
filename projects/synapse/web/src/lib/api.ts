@@ -2,7 +2,9 @@ import axios from 'axios';
 import { getToken } from './auth';
 import { getWiki } from './wiki';
 
-export const api = axios.create({ baseURL: '/' });
+// no-cache: polling endpoints must revalidate — a cached SPA-fallback response
+// for an /api URL would otherwise be replayed by the browser as stale HTML.
+export const api = axios.create({ baseURL: '/', headers: { 'Cache-Control': 'no-cache' } });
 
 /** Routes that address wikis explicitly (or span all of them) — no implicit ?wiki=. */
 const WIKI_EXEMPT = ['/api/wikis', '/api/bridges', '/api/librarian'];

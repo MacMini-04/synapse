@@ -1,0 +1,63 @@
+server:
+  host: 0.0.0.0
+  port: 8765
+  auth_token: ""
+
+vault:
+  path: ./vault
+  refs_dir: ./data/refs
+  watch: true
+
+llm:
+  provider: ollama
+  model: qwen3.5:4b-mlx
+  base_url: http://localhost:11434/v1
+  max_tokens: 8000
+
+embeddings:
+  model: sentence-transformers/all-MiniLM-L6-v2
+  dimension: 384
+
+activation:
+  seed_count: 8
+  max_nodes: 200
+  steps: 5
+  max_steps: 10
+  decay: 0.6
+  threshold: 0.15
+  leak: 0.9
+  num_heads: 4
+  refractory_steps: 2
+  degree_threshold_factor: 0.12
+  recency_threshold_factor: 0.25
+
+learning:
+  hebbian_lr: 0.05
+  failure_penalty: 0.03
+  max_edge_weight: 3.0
+  min_edge_weight: 0.05
+  weight_decay: 0.005
+
+auto_wiring:
+  enabled: true
+  interval_seconds: 3600
+  semantic_threshold: 0.72
+  cooccurrence_threshold: 2
+  prune_age_hours: 336.0
+  strengthen_success_boost: 0.1
+
+edges:
+  semantic_threshold: 0.78
+  semantic_top_k: 6
+
+storage:
+  db_path: ./data/synapse.db
+
+wikis:
+  root: ./data/wikis
+  meta_db_path: ./data/meta.db
+  sync_interval_seconds: 300
+
+librarian:
+  enabled: true
+  claim_timeout_seconds: 600

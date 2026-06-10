@@ -1,0 +1,384 @@
+"""REST API routes for the dashboard."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import PlainTextResponse
+
+from ..activation.learning import apply_outcome
+from ..graph.graph import build_graph, invalidate as invalidate_graph
+from ..ingest.pipeline import ingest_upload
+from ..storage.repos import note_id_for
+from .auth import require_token
+from .schemas import (
+    FiringRow,
+    GraphEdge,
+    GraphNode,
+    GraphResponse,
+    IngestTextRequest,
+    NoteCreateRequest,
+    NoteNeighbor,
+    NoteResponse,
+    NoteSummary,
+    NoteUpdateRequest,
+    OutcomeRequest,
+    RecallDetail,
+    RecallHistoryItem,
+    RecallHistoryResponse,
+    RecallNodeModel,
+    RecallRequest,
+    RecallResponse,
+    StatsResponse,
+    UploadResponse,
+)
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
+
+WIKI_PARAM = Query(default="default", description="wiki (cluster) id")
+
+
+def _state(request: Request):
+    return request.app.state
+
+
+def _ctx(request: Request, wiki: str = "default"):
+    """Resolve the wiki context (isolated cluster) for a request.
+
+    Falls back to the legacy single-wiki app.state when no registry exists
+    (old boots / lightweight tests)."""
+    reg = getattr(request.app.state, "registry", None)
+    if reg is None:
+        if wiki == "default":
+            return request.app.state
+        raise HTTPException(status_code=404, detail=f"wiki {wiki!r} not found")
+    try:
+        return reg.get(wiki)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"wiki {wiki!r} not found")
+
+
+def _librarian(request: Request):
+    return getattr(request.app.state, "librarian", None)
+
+
+# ----------------------------------------------------------------- stats
+@router.get("/stats", response_model=StatsResponse)
+def get_stats(request: Request, wiki: str = WIKI_PARAM) -> StatsResponse:
+    conn = _ctx(request, wiki).repos.notes.conn
+    notes = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='note'").fetchone()["c"]
+    refs = conn.execute("SELECT COUNT(*) AS c FROM notes WHERE kind='reference'").fetchone()["c"]
+    edges = conn.execute("SELECT COUNT(*) AS c FROM edges").fetchone()["c"]
+    queries = conn.execute("SELECT COUNT(*) AS c FROM queries").fetchone()["c"]
+    return StatsResponse(notes=notes, references=refs, synapses=edges, recalls=queries)
+
+
+# ----------------------------------------------------------------- graph
+def _graph_payload(repos, *, id_prefix: str = "", wiki: str | None = None) -> tuple[list, list]:
+    g = build_graph(repos, use_cache=True)
+    nodes = [
+        GraphNode(
+            id=f"{id_prefix}{nid}",
+            label=g.nodes[nid].get("title") or g.nodes[nid].get("rel_path") or nid,
+            kind=g.nodes[nid].get("kind", "note"),
+            degree=g.degree(nid),
+            tags=list(g.nodes[nid].get("tags") or []),
+            wiki=wiki,
+            note_id=nid if id_prefix else None,
+        )
+        for nid in g.nodes
+    ]
+    edges = []
+    for src, dst, data in g.edges(data=True):
+        types = data.get("types") or {}
+        etype = max(types.items(), key=lambda kv: kv[1])[0] if types else "link"
+        edges.append(
+            GraphEdge(
+                source=f"{id_prefix}{src}", target=f"{id_prefix}{dst}",
+                weight=float(data.get("weight", 1.0)), type=etype,
+            )
+        )
+    return nodes, edges
+
+
+@router.get("/graph", response_model=GraphResponse)
+def get_graph(request: Request, wiki: str = WIKI_PARAM) -> GraphResponse:
+    if wiki == "__all__":
+        reg = getattr(request.app.state, "registry", None)
+        if reg is None:
+            nodes, edges = _graph_payload(_state(request).repos)
+            return GraphResponse(nodes=nodes, edges=edges)
+        all_nodes, all_edges = [], []
+        for wid, ctx in reg.contexts.items():
+            nodes, edges = _graph_payload(ctx.repos, id_prefix=f"{wid}:", wiki=wid)
+            all_nodes.extend(nodes)
+            all_edges.extend(edges)
+        node_ids = {n.id for n in all_nodes}
+        for b in reg.meta.list_bridges():
+            src, dst = f"{b.from_wiki}:{b.from_note}", f"{b.to_wiki}:{b.to_note}"
+            if src in node_ids and dst in node_ids:
+                all_edges.append(GraphEdge(source=src, target=dst, weight=b.weight, type="bridge"))
+        return GraphResponse(nodes=all_nodes, edges=all_edges)
+    repos = _ctx(request, wiki).repos
+    nodes, edges = _graph_payload(repos)
+    return GraphResponse(nodes=nodes, edges=edges)
+
+
+# ----------------------------------------------------------------- notes
+def _neighbors(repos, note_id: str):
+    out = []
+    for e in repos.edges.for_note(note_id):
+        out.append(NoteNeighbor(source=e.src, target=e.dst, weight=float(e.weight), type=e.edge_type))
+    return out
+
+
+@router.get("/notes", response_model=list[NoteSummary])
+def list_notes(request: Request, wiki: str = WIKI_PARAM) -> list[NoteSummary]:
+    repos = _ctx(request, wiki).repos
+    g = build_graph(repos, use_cache=True)
+    out = []
+    for n in repos.notes.list():
+        out.append(
+            NoteSummary(
+                id=n.id, title=n.title, path=n.rel_path, kind=n.kind,
+                tags=list(n.tags or []), degree=g.degree(n.id) if n.id in g else 0,
+            )
+        )
+    return out
+
+
+@router.get("/notes/{note_id}", response_model=NoteResponse)
+def get_note(request: Request, note_id: str, wiki: str = WIKI_PARAM) -> NoteResponse:
+    repos = _ctx(request, wiki).repos
+    n = repos.notes.get(note_id)
+    if n is None:
+        raise HTTPException(status_code=404, detail="note not found")
+    return NoteResponse(
+        id=n.id, path=n.rel_path, title=n.title, tags=n.tags, kind=n.kind,
+        source_ref=n.source_ref, content=n.content, neighbors=_neighbors(repos, n.id),
+    )
+
+
+@router.put("/notes/{note_id}", response_model=NoteResponse)
+def update_note(
+    request: Request, note_id: str, body: NoteUpdateRequest, wiki: str = WIKI_PARAM
+) -> NoteResponse:
+    st = _ctx(request, wiki)
+    repos, indexer = st.repos, st.indexer
+    n = repos.notes.get(note_id)
+    if n is None:
+        raise HTTPException(status_code=404, detail="note not found")
+    abs_path = st.vault_root / n.rel_path
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(body.content, encoding="utf-8")
+    indexer.index_file(abs_path)
+    indexer.rebuild_edges()
+    invalidate_graph()
+    updated = repos.notes.get(note_id)
+    return NoteResponse(
+        id=updated.id, path=updated.rel_path, title=updated.title, tags=updated.tags,
+        kind=updated.kind, source_ref=updated.source_ref, content=updated.content,
+        neighbors=_neighbors(repos, updated.id),
+    )
+
+
+@router.post("/notes", response_model=NoteResponse, status_code=201)
+def create_note(request: Request, body: NoteCreateRequest, wiki: str = WIKI_PARAM) -> NoteResponse:
+    st = _ctx(request, wiki)
+    repos, indexer = st.repos, st.indexer
+    rel = body.path.lstrip("/")
+    if not rel.endswith(".md"):
+        rel += ".md"
+    abs_path = (st.vault_root / rel).resolve()
+    try:
+        abs_path.relative_to(st.vault_root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="path escapes vault")
+    if abs_path.exists():
+        raise HTTPException(status_code=409, detail="note already exists")
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(body.content, encoding="utf-8")
+    indexer.index_file(abs_path)
+    indexer.rebuild_edges()
+    invalidate_graph()
+    n = repos.notes.get(note_id_for(rel))
+    return NoteResponse(
+        id=n.id, path=n.rel_path, title=n.title, tags=n.tags, kind=n.kind,
+        source_ref=n.source_ref, content=n.content, neighbors=_neighbors(repos, n.id),
+    )
+
+
+@router.delete("/notes/{note_id}", status_code=204)
+def delete_note(request: Request, note_id: str, wiki: str = WIKI_PARAM) -> None:
+    st = _ctx(request, wiki)
+    repos, indexer = st.repos, st.indexer
+    n = repos.notes.get(note_id)
+    if n is None:
+        raise HTTPException(status_code=404, detail="note not found")
+    abs_path = st.vault_root / n.rel_path
+    if abs_path.exists():
+        try:
+            abs_path.unlink()
+        except OSError:
+            pass
+    indexer.delete_file(abs_path)
+    indexer.rebuild_edges()
+    invalidate_graph()
+
+
+# ----------------------------------------------------------------- upload
+@router.post("/upload", response_model=UploadResponse)
+async def upload(request: Request, file: UploadFile = File(...), wiki: str = WIKI_PARAM) -> UploadResponse:
+    st = _ctx(request, wiki)
+    if getattr(st, "ingestor", None) is None:
+        raise HTTPException(
+            status_code=503,
+            detail="ingestion unavailable: no LLM API key configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)",
+        )
+    data = await file.read()
+    summary = ingest_upload(
+        data=data,
+        filename=file.filename or "upload",
+        indexer=st.indexer,
+        ingestor=st.ingestor,
+        repos=st.repos,
+        vault_root=st.vault_root,
+        refs_dir=st.refs_dir,
+    )
+    invalidate_graph()
+    _enqueue_librarian_followups(request, wiki, summary, st.repos)
+    return UploadResponse(**summary.as_dict())
+
+
+def _enqueue_librarian_followups(request: Request, wiki: str, summary, repos) -> None:
+    queue = _librarian(request)
+    if queue is None:
+        return
+    from ..wikis.librarian import enqueue_after_ingest
+
+    enqueue_after_ingest(queue, wiki, summary, repos)
+
+
+# ----------------------------------------------------------------- recall
+def _recall_response(res) -> RecallResponse:
+    return RecallResponse(
+        query_id=res.query_id,
+        nodes=[
+            RecallNodeModel(
+                id=h.id, title=h.title, path=h.path, kind=h.kind,
+                activation=h.activation, step=h.step, snippet=h.snippet,
+            )
+            for h in res.nodes
+        ],
+        markdown=res.markdown,
+        trace=res.trace,
+        seeds=res.seeds,
+        steps_used=getattr(res, "steps_used", 0),
+        hebbian_updates=getattr(res, "hebbian_updates", 0),
+    )
+
+
+def _run_recall_or_500(request: Request, wiki: str, query: str, **kwargs):
+    try:
+        return _ctx(request, wiki).recall_engine.run(query, **kwargs)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("recall failed for query %r", query)
+        raise HTTPException(status_code=500, detail=f"recall failed: {exc}") from exc
+
+
+@router.post("/recall", response_model=RecallResponse)
+def run_recall(request: Request, body: RecallRequest, wiki: str = WIKI_PARAM) -> RecallResponse:
+    res = _run_recall_or_500(
+        request, wiki, body.query,
+        max_nodes=body.max_nodes, max_tokens=body.max_tokens, recency_boost=body.recency_boost,
+    )
+    return _recall_response(res)
+
+
+@router.get("/recall")
+def get_recall(
+    request: Request,
+    q: str = Query(..., description="what to recall"),
+    max_nodes: Optional[int] = None,
+    max_tokens: Optional[int] = None,
+    format: str = Query("json", description="'json' (default) or 'markdown'"),
+    wiki: str = WIKI_PARAM,
+):
+    """Agent-friendly GET retrieval. ``?format=markdown`` returns the assembled
+    knowledge as plain text, ready to drop straight into an agent's context."""
+    res = _run_recall_or_500(request, wiki, q, max_nodes=max_nodes, max_tokens=max_tokens, recency_boost=True)
+    if format == "markdown":
+        return PlainTextResponse(res.markdown)
+    return _recall_response(res)
+
+
+# ----------------------------------------------------------------- ingest (HTTP)
+@router.post("/ingest", response_model=UploadResponse)
+def ingest_text(request: Request, body: IngestTextRequest, wiki: str = WIKI_PARAM) -> UploadResponse:
+    """Agent-friendly text ingestion over plain HTTP (mirrors the MCP `ingest_text`)."""
+    st = _ctx(request, wiki)
+    if getattr(st, "ingestor", None) is None:
+        raise HTTPException(
+            status_code=503,
+            detail="ingestion unavailable: no LLM API key configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)",
+        )
+    summary = ingest_upload(
+        data=body.text.encode("utf-8"),
+        filename=body.filename,
+        indexer=st.indexer,
+        ingestor=st.ingestor,
+        repos=st.repos,
+        vault_root=st.vault_root,
+        refs_dir=st.refs_dir,
+    )
+    invalidate_graph()
+    _enqueue_librarian_followups(request, wiki, summary, st.repos)
+    return UploadResponse(**summary.as_dict())
+
+
+@router.get("/recalls", response_model=RecallHistoryResponse)
+def list_recalls(
+    request: Request, limit: int = Query(default=50, ge=1, le=500), wiki: str = WIKI_PARAM
+) -> RecallHistoryResponse:
+    qs = _ctx(request, wiki).repos.queries.list(limit=limit)
+    return RecallHistoryResponse(
+        recalls=[
+            RecallHistoryItem(id=q.id, text=q.text or "", outcome=q.outcome, created_at=float(q.created_at or 0.0))
+            for q in qs
+        ]
+    )
+
+
+@router.get("/recall/{query_id}", response_model=RecallDetail)
+def recall_detail(request: Request, query_id: str, wiki: str = WIKI_PARAM) -> RecallDetail:
+    repos = _ctx(request, wiki).repos
+    q = repos.queries.get(query_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="recall not found")
+    firing = [
+        FiringRow(note_id=nid, activation=act, step=step)
+        for (nid, act, step) in repos.queries.firing(query_id)
+    ]
+    return RecallDetail(
+        id=q.id, text=q.text or "", outcome=q.outcome,
+        created_at=float(q.created_at or 0.0), firing=firing,
+    )
+
+
+@router.post("/recall/{query_id}/outcome")
+def set_outcome(request: Request, query_id: str, body: OutcomeRequest, wiki: str = WIKI_PARAM) -> dict:
+    st = _ctx(request, wiki)
+    if st.repos.queries.get(query_id) is None:
+        raise HTTPException(status_code=404, detail="recall not found")
+    if body.outcome not in ("success", "partial", "failure"):
+        raise HTTPException(status_code=400, detail="invalid outcome")
+    summary = apply_outcome(st.repos, query_id, body.outcome, st.cfg)
+    invalidate_graph()
+    return {"outcome": body.outcome, **summary}

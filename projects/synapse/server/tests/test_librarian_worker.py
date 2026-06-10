@@ -248,3 +248,10 @@ def test_workers_start_via_lifespan(cfg, monkeypatch):
         a = c.get("/api/librarian/activity", headers=AUTH).json()
         assert [w["wiki_id"] for w in a["workers"]] == ["default"]
         assert a["workers"][0]["agent"] == "librarian:default"
+
+
+def test_unknown_api_path_is_404_not_spa_fallback(client):
+    """The SPA fallback must never answer /api/* — it poisons browser caches."""
+    r = client.get("/api/definitely-not-an-endpoint", headers=AUTH)
+    assert r.status_code == 404
+    assert "text/html" not in (r.headers.get("content-type") or "")

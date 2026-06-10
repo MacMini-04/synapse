@@ -256,14 +256,21 @@ def _mount_static(app: FastAPI, cfg: SynapseConfig) -> None:
         from starlette.exceptions import HTTPException as _StarletteHTTPException
 
         class _SPAStatics(StaticFiles):
+            # Never swallow API-ish 404s: serving (cacheable) index.html for
+            # /api/* poisons browser caches and masks missing endpoints.
+            _NO_FALLBACK = ("api/", "files/", "mcp/")
+
+            def _spa_path(self, path: str) -> bool:
+                return not path.lstrip("/").startswith(self._NO_FALLBACK)
+
             async def get_response(self, path, scope):
                 try:
                     resp = await super().get_response(path, scope)
                 except _StarletteHTTPException as exc:
-                    if exc.status_code == 404:
+                    if exc.status_code == 404 and self._spa_path(path):
                         return await super().get_response("index.html", scope)
                     raise
-                if resp.status_code == 404:
+                if resp.status_code == 404 and self._spa_path(path):
                     return await super().get_response("index.html", scope)
                 return resp
 
