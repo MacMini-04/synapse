@@ -1,6 +1,10 @@
+import sqlite3
+
 import networkx as nx
+import numpy as np
 
 from synapse.activation.engine import run_activation
+from synapse.activation.engine_v2 import GraphEngine
 from synapse.activation.recall import RecallEngine, resolve_sources
 from synapse.storage.repos import note_id_for
 
@@ -188,3 +192,120 @@ def test_recall_nodes_carry_sources_and_markdown_line(vault, indexer, repos, emb
     assert hit.sources[0]["download_url"] == "/files/abc123__report.pdf"
     # markdown: the node section ends with a Sources: line of links
     assert "Sources: [report.pdf](/files/abc123__report.pdf)" in res.markdown
+
+
+# ---------------------------------------------------------------- inhibition
+def _mem_conn():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE edge_learned_weights (key TEXT PRIMARY KEY, blob BLOB);
+        CREATE TABLE note_meta (note_id TEXT PRIMARY KEY, created_at REAL,
+                                last_recall_at REAL, recall_count INTEGER);
+        """
+    )
+    return conn
+
+
+class _FakeNote:
+    def __init__(self, nid):
+        self.id = nid
+        self.rel_path = f"{nid}.md"
+        self.title = nid
+        self.tags = []
+        self.kind = "note"
+
+
+class _FakeEdge:
+    def __init__(self, src, dst, weight, edge_type="link"):
+        self.src = src
+        self.dst = dst
+        self.weight = weight
+        self.edge_type = edge_type
+
+
+def _hub_run(**inhibition):
+    """Hub + 10 weak neighbours. Head init uses np.random — reseeding makes
+    two engines bit-identical, so runs differ only by the inhibition knobs.
+    (num_heads must be >= 3: the gate init writes gate[3, 2].)"""
+    np.random.seed(7)
+    nodes = ["hub"] + [f"n{i}" for i in range(10)]
+    edges = []
+    for i in range(10):
+        edges.append(_FakeEdge("hub", f"n{i}", 2.5 + 0.01 * i))  # distinct: no ties
+        edges.append(_FakeEdge(f"n{i}", "hub", 0.5))
+    engine = GraphEngine(
+        edges=edges,
+        notes=[_FakeNote(n) for n in nodes],
+        conn=_mem_conn(),
+        dim=16,
+        num_heads=4,
+        refractory_steps=0,
+        base_decay=0.9,
+        base_leak=0.9,
+        hebbian_lr=0.0,    # no Hebbian
+        weight_decay=0.0,  # no head decay
+        **inhibition,
+    )
+    return engine.run({"hub": 1.0}, steps=3, query_vec=None, enable_hebbian=False)
+
+
+def test_inhibition_suppresses_hub_neighbour_glow():
+    off = _hub_run(inhibition_enabled=False)
+    on = _hub_run(
+        inhibition_enabled=True,
+        inhibition_top_fraction=0.1,
+        inhibition_min_winners=1,
+        inhibition_strength=0.9,
+    )
+    # the hub itself wins in both runs
+    assert max(off.final, key=off.final.get) == "hub"
+    assert max(on.final, key=on.final.get) == "hub"
+    # without inhibition the hub keeps all 10 weak neighbours lit;
+    # with it only the winners survive
+    strong_off = {n for n, v in off.final.items() if v > 0.2}
+    strong_on = {n for n, v in on.final.items() if v > 0.2}
+    assert len(strong_off) == 11
+    assert len(strong_on) < len(strong_off)
+    # losers were scaled down: total activation mass strictly drops
+    assert sum(on.final.values()) < sum(off.final.values())
+
+
+def test_inhibition_disabled_flag_is_a_pure_passthrough():
+    off = _hub_run(inhibition_enabled=False)
+    zero = _hub_run(
+        inhibition_enabled=True,
+        inhibition_top_fraction=0.1,
+        inhibition_min_winners=1,
+        inhibition_strength=0.0,  # losers scaled by (1 - 0) = 1: a no-op
+    )
+    # disabled == the pre-inhibition math, bit for bit
+    assert off.final == zero.final
+
+
+def test_inhibition_min_winners_floor_protects_small_firing_sets():
+    off = _hub_run(inhibition_enabled=False)
+    floored = _hub_run(
+        inhibition_enabled=True,
+        inhibition_top_fraction=0.2,
+        inhibition_min_winners=20,  # k = max(20, ceil(0.2*11)) >= len(firing)
+        inhibition_strength=0.9,
+    )
+    assert off.final == floored.final
+
+
+def test_recall_engine_plumbs_inhibition_config(vault, indexer, repos, embeddings, cfg):
+    cfg.recall.inhibition.enabled = False
+    cfg.recall.inhibition.top_fraction = 0.4
+    cfg.recall.inhibition.min_winners = 5
+    cfg.recall.inhibition.strength = 0.33
+    _write(vault, "a.md", "---\ntitle: Neurons\n---\nNeurons fire and wire.")
+    indexer.scan_vault()
+    engine = RecallEngine(repos, embeddings, cfg)
+    engine.run("neurons", max_nodes=5)
+    g = engine._engine
+    assert g.inhibition_enabled is False
+    assert g.inhibition_top_fraction == 0.4
+    assert g.inhibition_min_winners == 5
+    assert g.inhibition_strength == 0.33

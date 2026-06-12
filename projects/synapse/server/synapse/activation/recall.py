@@ -188,6 +188,7 @@ class RecallEngine:
             if not types:
                 edges.append(_Edge(src, dst, float(data.get("weight", 1.0)), "link"))
         notes = list(self.repos.notes.list())
+        inh = self.cfg.recall.inhibition
         self._engine = GraphEngine(
             edges=edges,
             notes=notes,
@@ -203,6 +204,10 @@ class RecallEngine:
             max_weight=self.cfg.learning.max_edge_weight,
             degree_threshold_factor=getattr(self.cfg.activation, "degree_threshold_factor", 0.12),
             recency_threshold_factor=getattr(self.cfg.activation, "recency_threshold_factor", 0.25),
+            inhibition_enabled=inh.enabled,
+            inhibition_top_fraction=inh.top_fraction,
+            inhibition_min_winners=inh.min_winners,
+            inhibition_strength=inh.strength,
         )
         self._engine_fp = self._graph_fingerprint()
         return self._engine

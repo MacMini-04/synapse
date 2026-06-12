@@ -81,6 +81,10 @@ class GraphEngine:
         degree_threshold_factor: float = 0.12,
         recency_threshold_factor: float = 0.25,
         max_refractory_discount: float = 0.6,
+        inhibition_enabled: bool = True,
+        inhibition_top_fraction: float = 0.2,
+        inhibition_min_winners: int = 3,
+        inhibition_strength: float = 0.5,
     ):
         self.conn = conn
         self.dim = dim
@@ -95,6 +99,10 @@ class GraphEngine:
         self.degree_threshold_factor = degree_threshold_factor
         self.recency_threshold_factor = recency_threshold_factor
         self.max_refractory_discount = max_refractory_discount
+        self.inhibition_enabled = inhibition_enabled
+        self.inhibition_top_fraction = inhibition_top_fraction
+        self.inhibition_min_winners = inhibition_min_winners
+        self.inhibition_strength = inhibition_strength
 
         # --- Build node index ------------------------------------------------
         self.notes = {n.id: n for n in notes}
@@ -372,6 +380,20 @@ class GraphEngine:
             # 5. Update activation: leak + new spread (only if fired)
             new_A = self.base_leak * A + blended * fire_mask.astype(np.float32)
             A = np.clip(new_A, 0.0, 1.0)
+
+            # 5b. Lateral inhibition: this step's top firers suppress the rest
+            # (winners = top max(min_winners, ceil(top_fraction * len(firing))));
+            # non-winners scale by (1 - strength). Config: cfg.recall.inhibition.
+            if self.inhibition_enabled and np.any(fire_mask):
+                firing_idx = np.flatnonzero(fire_mask)
+                k = max(
+                    self.inhibition_min_winners,
+                    math.ceil(self.inhibition_top_fraction * firing_idx.size),
+                )
+                if firing_idx.size > k:
+                    order = np.argsort(A[firing_idx])[::-1]
+                    losers = firing_idx[order[k:]]
+                    A[losers] *= 1.0 - self.inhibition_strength
 
             # 6. Hebbian plasticity: strengthen edges between co-firing nodes
             if enable_hebbian and np.any(fire_mask):
