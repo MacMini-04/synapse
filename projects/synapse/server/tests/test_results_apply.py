@@ -133,12 +133,31 @@ def test_apply_link_rejects_unknown_note_path(env):
         apply_result(env.registry, env.ctx, task, {"links": ["ghost.md"]})
 
 
-# ------------------------------------------------- not-yet-available handlers
-@pytest.mark.parametrize("task_type", ["bridge", "digest", "curate"])
-def test_phase4_handlers_not_yet_available(env, task_type):
-    task = _task(task_type, {})
-    with pytest.raises(ResultError, match="not yet available"):
+# ------------------------------------------- master-handler schema rejections
+def test_apply_bridge_rejects_bad_schema(env):
+    task = _task("bridge", {"date": "2026-06-12"})
+    with pytest.raises(ResultError, match="bridges"):
         apply_result(env.registry, env.ctx, task, {"anything": True})
+    with pytest.raises(ResultError, match="from_wiki"):
+        apply_result(env.registry, env.ctx, task, {"bridges": [{}]})
+
+
+def test_apply_digest_rejects_bad_schema(env):
+    task = _task("digest", {"date": "2026-06-12"})
+    with pytest.raises(ResultError, match="title"):
+        apply_result(env.registry, env.ctx, task, {"body": "b"})
+    with pytest.raises(ResultError, match="body"):
+        apply_result(env.registry, env.ctx, task, {"title": "T", "body": "   "})
+
+
+def test_apply_curate_rejects_bad_schema(env):
+    task = _task("curate", {"date": "2026-06-12"})
+    with pytest.raises(ResultError, match="findings"):
+        apply_result(env.registry, env.ctx, task, {"anything": True})
+    with pytest.raises(ResultError, match="kind"):
+        apply_result(env.registry, env.ctx, task, {"findings": [
+            {"kind": "weird", "notes": ["a"], "explanation": "e"},
+        ]})
 
 
 def test_apply_enrich_index_rejects_bad_schema(env):

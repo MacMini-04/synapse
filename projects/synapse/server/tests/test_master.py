@@ -129,3 +129,90 @@ def test_cluster_regen_marks_master_dirty(registry, monkeypatch):
     monkeypatch.setattr(indexnotes, "_master_dirty", False)
     indexnotes.regenerate_index(registry, registry.default)
     assert indexnotes._master_dirty is True
+
+
+# ===================== Task 21 tests =====================
+
+def _claim(registry, wiki, ttype, payload):
+    from synapse.wikis.librarian import LibrarianQueue
+
+    queue = LibrarianQueue(registry.meta.conn)
+    queue.enqueue(wiki, ttype, payload)
+    return queue.claim_next(wiki_id=wiki, agent="test-agent", types=[ttype])
+
+
+def test_apply_bridge_result(registry):
+    from synapse.wikis.results import ResultError, apply_result
+
+    a = registry.default
+    b = registry.create("team", "Team")
+    (a.vault_root / "left.md").write_text("# Left\nshared topic", encoding="utf-8")
+    (b.vault_root / "right.md").write_text("# Right\nshared topic", encoding="utf-8")
+    a.indexer.index_file(a.vault_root / "left.md")
+    b.indexer.index_file(b.vault_root / "right.md")
+    mctx = registry.get("master")
+    left, right = note_id_for("left.md"), note_id_for("right.md")
+    task = _claim(registry, "master", "bridge",
+                  {"note_id": "master:bridge", "date": "2026-06-12"})
+
+    # Unknown note in the from-wiki -> rejected, nothing created.
+    with pytest.raises(ResultError):
+        apply_result(registry, mctx, task, {"bridges": [
+            {"from_wiki": "default", "from_note": "missing",
+             "to_wiki": "team", "to_note": right},
+        ]})
+
+    applied = apply_result(registry, mctx, task, {"bridges": [
+        {"from_wiki": "default", "from_note": left, "to_wiki": "team",
+         "to_note": right, "weight": 0.8, "reason": "same topic"},
+    ]})
+    assert applied["bridges_created"] == 1
+    quads = {
+        (x.from_wiki, x.to_wiki, x.from_note, x.to_note)
+        for x in registry.meta.list_bridges("team")
+    }
+    assert ("default", "team", left, right) in quads
+    events = registry.events.list(wiki="master", kinds=["bridge_created"])
+    assert any("same topic" in e["line"] for e in events)
+
+
+def test_apply_digest_result(registry):
+    from synapse.wikis.results import ResultError, apply_result
+
+    mctx = registry.get("master")
+    task = _claim(registry, "master", "digest",
+                  {"note_id": "x", "date": "2026-06-12"})
+    with pytest.raises(ResultError):
+        apply_result(registry, mctx, task, {"title": "", "body": "b"})
+    applied = apply_result(
+        registry, mctx, task, {"title": "Week 24", "body": "Quiet week."}
+    )
+    assert applied["path"] == "digests/2026-06-12.md"
+    text = (mctx.vault_root / "digests" / "2026-06-12.md").read_text(encoding="utf-8")
+    assert "title: Week 24" in text
+    assert "Quiet week." in text
+    assert mctx.repos.notes.get_by_path("digests/2026-06-12.md") is not None
+    assert len(registry.events.list(wiki="master", kinds=["digest_written"])) == 1
+
+
+def test_apply_curate_result(registry):
+    from synapse.wikis.results import ResultError, apply_result
+
+    mctx = registry.get("master")
+    task = _claim(registry, "master", "curate",
+                  {"note_id": "y", "date": "2026-06-12"})
+    with pytest.raises(ResultError):
+        apply_result(registry, mctx, task, {"findings": [
+            {"kind": "weird", "notes": ["a"], "explanation": "e"},
+        ]})
+    applied = apply_result(registry, mctx, task, {"findings": [
+        {"kind": "duplicate", "notes": ["default:left.md", "team:right.md"],
+         "explanation": "Same note twice."},
+    ]})
+    assert applied["path"] == "reports/curation-2026-06-12.md"
+    text = (mctx.vault_root / "reports" / "curation-2026-06-12.md").read_text(
+        encoding="utf-8"
+    )
+    assert "## duplicate" in text
+    assert "Same note twice." in text
+    assert len(registry.events.list(wiki="master", kinds=["curation_written"])) == 1

@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import frontmatter
@@ -390,13 +391,147 @@ def _apply_enrich_index(registry, ctx, task: dict, result: dict) -> dict:
     return {"entries_merged": len(entries)}
 
 
-def _not_yet_available(task_type: str):
-    """Placeholder until the master-librarian phase lands these handlers."""
+def _apply_bridge(registry, ctx, task: dict, result: dict) -> dict:
+    bridges = result.get("bridges")
+    if not isinstance(bridges, list) or not bridges:
+        raise ResultError("bridge result needs a non-empty 'bridges' list")
+    # Validate everything before creating anything (422 must leave no
+    # half-applied state — the task stays claimed and the agent re-posts).
+    for spec in bridges:
+        if not isinstance(spec, dict):
+            raise ResultError("each bridge must be an object")
+        for key in ("from_wiki", "from_note", "to_wiki", "to_note"):
+            if not isinstance(spec.get(key), str) or not spec[key]:
+                raise ResultError(f"bridge needs a string {key!r}")
+        if not isinstance(spec.get("weight", 1.0), (int, float)):
+            raise ResultError("bridge weight must be a number")
+        for wkey, nkey in (("from_wiki", "from_note"), ("to_wiki", "to_note")):
+            try:
+                wctx = registry.get(spec[wkey])
+            except KeyError:
+                raise ResultError(f"unknown wiki {spec[wkey]!r}")
+            if wctx.repos.notes.get(spec[nkey]) is None:
+                raise ResultError(
+                    f"note {spec[nkey]!r} not found in wiki {spec[wkey]!r}"
+                )
+    actor = f"agent:{task.get('claimed_by') or 'anonymous'}"
+    ids: list[str] = []
+    for spec in bridges:
+        bridge = registry.meta.add_bridge(
+            spec["from_wiki"], spec["from_note"], spec["to_wiki"], spec["to_note"],
+            weight=float(spec.get("weight", 1.0)), granted_by=actor,
+        )
+        ids.append(bridge.id)
+        registry.events.emit(
+            "master",
+            "bridge_created",
+            f"bridge {spec['from_wiki']} -> {spec['to_wiki']}: "
+            f"{spec.get('reason') or 'agent bridge'}",
+            actor=actor,
+            subject=bridge.id,
+            meta={"from_wiki": spec["from_wiki"], "to_wiki": spec["to_wiki"]},
+        )
+    invalidate_graph()
+    from .indexnotes import mark_master_dirty
 
-    def handler(registry, ctx, task, result):  # noqa: ARG001
-        raise ResultError("handler not yet available")
+    mark_master_dirty()
+    return {"bridges_created": len(ids), "bridge_ids": ids}
 
-    return handler
+
+def _apply_digest(registry, ctx, task: dict, result: dict) -> dict:
+    title = result.get("title")
+    body = result.get("body")
+    if not isinstance(title, str) or not title.strip():
+        raise ResultError("digest result needs a non-empty string 'title'")
+    if not isinstance(body, str) or not body.strip():
+        raise ResultError("digest result needs a non-empty string 'body'")
+    date = _task_date(task)
+    rel = f"digests/{date}.md"
+    abs_path = _safe_abs(rel, ctx.vault_root)
+    meta = {"title": title.strip(), "tags": ["digest"], "kind": "note"}
+    text = (
+        "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n"
+        + body.strip() + "\n"
+    )
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(text, encoding="utf-8")
+    ctx.indexer.index_file(abs_path)
+    ctx.indexer.rebuild_edges()
+    invalidate_graph()
+    actor = f"agent:{task.get('claimed_by') or 'anonymous'}"
+    registry.events.emit(
+        "master", "digest_written", f"digest written: {title.strip()}",
+        actor=actor, subject=rel,
+    )
+    from .indexnotes import regenerate_index
+
+    regenerate_index(registry, ctx)  # master's own index; also marks master dirty
+    return {"path": rel}
+
+
+def _apply_curate(registry, ctx, task: dict, result: dict) -> dict:
+    findings = result.get("findings")
+    if not isinstance(findings, list):
+        raise ResultError("curate result needs a 'findings' list")
+    for finding in findings:
+        if not isinstance(finding, dict):
+            raise ResultError("each finding must be an object")
+        if finding.get("kind") not in ("duplicate", "contradiction"):
+            raise ResultError("finding kind must be 'duplicate' or 'contradiction'")
+        if not isinstance(finding.get("notes"), list) or not finding["notes"]:
+            raise ResultError("finding needs a non-empty 'notes' list")
+        explanation = finding.get("explanation")
+        if not isinstance(explanation, str) or not explanation.strip():
+            raise ResultError("finding needs a non-empty 'explanation'")
+    date = _task_date(task)
+    rel = f"reports/curation-{date}.md"
+    abs_path = _safe_abs(rel, ctx.vault_root)
+    lines = [f"# Curation report — {date}", ""]
+    if not findings:
+        lines.append("No duplicates or contradictions found.")
+    for finding in findings:
+        notes_txt = ", ".join(str(n) for n in finding["notes"])
+        lines += [
+            f"## {finding['kind']}: {notes_txt}",
+            "",
+            finding["explanation"].strip(),
+            "",
+        ]
+    meta = {"title": f"Curation report {date}", "tags": ["curation"], "kind": "note"}
+    text = (
+        "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n"
+        + "\n".join(lines).strip() + "\n"
+    )
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(text, encoding="utf-8")
+    ctx.indexer.index_file(abs_path)
+    ctx.indexer.rebuild_edges()
+    invalidate_graph()
+    actor = f"agent:{task.get('claimed_by') or 'anonymous'}"
+    registry.events.emit(
+        "master",
+        "curation_written",
+        f"curation report written: {len(findings)} finding(s)",
+        actor=actor,
+        subject=rel,
+    )
+    from .indexnotes import regenerate_index
+
+    regenerate_index(registry, ctx)  # master's own index; also marks master dirty
+    return {"path": rel, "findings": len(findings)}
+
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _task_date(task: dict) -> str:
+    """Server-stamped date from the task payload (scheduler supplies it)."""
+    date = str((task.get("payload") or {}).get("date") or "").strip()
+    if not date:
+        date = time.strftime("%Y-%m-%d", time.gmtime())
+    if not _DATE_RE.match(date):
+        raise ResultError(f"invalid date {date!r} in task payload")
+    return date
 
 
 # Applies that mutate notes refresh the wiki's index listing (spec §5.3).
@@ -408,10 +543,9 @@ _HANDLERS = {
     "link": _apply_link,
     "extract": _apply_extract,
     "enrich_index": _apply_enrich_index,
-    # Remaining master-librarian handlers arrive in Task 21:
-    "bridge": _not_yet_available("bridge"),
-    "digest": _not_yet_available("digest"),
-    "curate": _not_yet_available("curate"),
+    "bridge": _apply_bridge,
+    "digest": _apply_digest,
+    "curate": _apply_curate,
 }
 
 
