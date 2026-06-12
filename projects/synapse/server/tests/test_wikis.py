@@ -86,12 +86,17 @@ def test_bridges_and_merged_graph(client):
     bridge = r.json()
 
     bridges = client.get("/api/bridges?wiki=team", headers=AUTH).json()
-    assert len(bridges) == 1
+    # structural bridges master<->team plus the user-created default->team bridge
+    assert len(bridges) == 3
+    user = [b for b in bridges if b["granted_by"] == "token"]
+    assert len(user) == 1
+    assert user[0]["from_wiki"] == "default"
 
     merged = client.get("/api/graph?wiki=__all__", headers=AUTH).json()
     node_ids = {n["id"] for n in merged["nodes"]}
     assert f"default:{a['id']}" in node_ids and f"team:{b['id']}" in node_ids
     bridge_edges = [e for e in merged["edges"] if e["type"] == "bridge"]
+    # structural master bridges do not appear until master has an index note (Task 20)
     assert len(bridge_edges) == 1
     assert bridge_edges[0]["source"] == f"default:{a['id']}"
 

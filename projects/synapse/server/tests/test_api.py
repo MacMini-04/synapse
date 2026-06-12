@@ -86,15 +86,23 @@ def test_agent_ingest_http(client):
 def test_events_empty_feed(client):
     r = client.get("/api/events", headers=AUTH)
     assert r.status_code == 200
-    assert r.json() == {"events": [], "last_id": 0}
+    body = r.json()
+    # master wiki is auto-created on app startup
+    assert len(body["events"]) >= 1
+    assert body["events"][0]["kind"] == "wiki_created"
+    assert body["events"][0]["subject"] == "master"
 
 
 def test_events_feed_cursor_and_filters(client):
+    # clear master startup events from baseline
+    base = client.get("/api/events", headers=AUTH).json()["last_id"]
+
     assert client.post("/api/wikis", headers=AUTH, json={"name": "Feed One"}).status_code == 201
     assert client.post("/api/wikis", headers=AUTH, json={"name": "Feed Two"}).status_code == 201
 
-    body = client.get("/api/events", headers=AUTH).json()
-    assert [e["kind"] for e in body["events"]] == ["wiki_created", "wiki_created"]
+    body = client.get(f"/api/events?since_id={base}", headers=AUTH).json()
+    kinds = [e["kind"] for e in body["events"]]
+    assert "wiki_created" in kinds
     assert body["last_id"] == body["events"][-1]["id"]
 
     # cursor: nothing newer than last_id yet
@@ -111,7 +119,7 @@ def test_events_feed_cursor_and_filters(client):
     only_created = client.get("/api/events?kinds=wiki_created", headers=AUTH).json()
     assert {e["kind"] for e in only_created["events"]} == {"wiki_created"}
     one_wiki = client.get("/api/events?wiki=feed-one", headers=AUTH).json()
-    assert len(one_wiki["events"]) == 1
+    assert len(one_wiki["events"]) == 2  # wiki_created + bridge_created
     assert one_wiki["events"][0]["wiki_id"] == "feed-one"
 
 

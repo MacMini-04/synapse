@@ -21,14 +21,14 @@ from ..activation.recall import RecallEngine
 from ..config import SynapseConfig
 from ..graph.indexer import Indexer
 from ..storage.db import connect
-from ..storage.repos import EdgeRepo, NoteRepo, QueryRepo, SourceFileRepo
+from ..storage.repos import EdgeRepo, NoteRepo, QueryRepo, SourceFileRepo, note_id_for
 from .events import EventLog
 from .meta import MetaRepo, WikiRecord, connect_meta
 
 log = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
-RESERVED_IDS = {"__all__", "all", "api", "files", "mcp"}
+RESERVED_IDS = {"__all__", "all", "api", "files", "master", "mcp"}
 
 
 def slugify(name: str) -> str:
@@ -107,11 +107,38 @@ class WikiRegistry:
             self.meta.upsert_wiki(
                 WikiRecord(id="default", name="Main", color="#d4a843", created_at=time.time())
             )
+        self.ensure_master()
         for rec in self.meta.list_wikis():
             try:
                 self.contexts[rec.id] = self._build_context(rec)
             except Exception:  # noqa: BLE001
                 log.exception("failed to load wiki %r — skipping", rec.id)
+
+    def ensure_master(self) -> None:
+        """Create the reserved master wiki and its structural bridges.
+
+        Idempotent: re-running upserts the same bridge rows (``add_bridge``
+        is ON CONFLICT-safe) and emits nothing after first creation.
+        """
+        if self.meta.get_wiki("master") is None:
+            self.meta.upsert_wiki(
+                WikiRecord(
+                    id="master",
+                    name="Master",
+                    color="#d4a843",
+                    sync_type="none",
+                    created_at=time.time(),
+                )
+            )
+            self.events.emit(
+                "master", "wiki_created", "master wiki created", subject="master"
+            )
+        idx = note_id_for("index.md")
+        for rec in self.meta.list_wikis():
+            if rec.id == "master":
+                continue
+            self.meta.add_bridge("master", idx, rec.id, idx, weight=1.0, granted_by="server")
+            self.meta.add_bridge(rec.id, idx, "master", idx, weight=1.0, granted_by="server")
 
     def _paths_for(self, rec: WikiRecord) -> tuple[Path, Path, str]:
         """Return (vault_root, refs_dir, db_path) for a wiki record."""
@@ -241,6 +268,18 @@ class WikiRegistry:
 
         ctx = self._build_context(rec)
         self.contexts[wid] = ctx
+        if self.meta.get_wiki("master") is not None:
+            idx = note_id_for("index.md")
+            self.meta.add_bridge("master", idx, wid, idx, weight=1.0, granted_by="server")
+            self.meta.add_bridge(wid, idx, "master", idx, weight=1.0, granted_by="server")
+            self.events.emit(
+                wid, "bridge_created", f"structural bridge master <-> {wid}",
+                subject=idx, meta={"from_wiki": "master", "to_wiki": wid},
+            )
+            self.events.emit(
+                "master", "bridge_created", f"structural bridge {wid} <-> master",
+                subject=idx, meta={"from_wiki": wid, "to_wiki": "master"},
+            )
         if self.cfg.vault.watch:
             self.start_watchers()
         self.events.emit(wid, "wiki_created", f"wiki '{rec.name}' created", subject=wid)
@@ -249,6 +288,8 @@ class WikiRegistry:
     def delete(self, wiki_id: str) -> None:
         if wiki_id == "default":
             raise ValueError("the default wiki cannot be deleted")
+        if wiki_id == "master":
+            raise ValueError("the master wiki cannot be deleted")
         ctx = self.contexts.pop(wiki_id, None)
         if ctx is not None:
             if ctx.watcher is not None:

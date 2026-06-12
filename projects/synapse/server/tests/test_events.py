@@ -118,15 +118,19 @@ def registry(cfg):
 
 def test_registry_emits_wiki_created_and_deleted(registry):
     registry.create(None, "Side Project")
-    assert [e["kind"] for e in registry.events.list(wiki="side-project")] == ["wiki_created"]
-    created = registry.events.list(wiki="side-project")[0]
+    kinds = [e["kind"] for e in registry.events.list(wiki="side-project")]
+    # master structural bridges are created alongside the new wiki
+    assert "wiki_created" in kinds
+    assert "bridge_created" in kinds
+    created = [e for e in registry.events.list(wiki="side-project") if e["kind"] == "wiki_created"][0]
     assert created["subject"] == "side-project"
     assert created["actor"] == "server"
     assert "Side Project" in created["line"]
 
     registry.delete("side-project")
     kinds = [e["kind"] for e in registry.events.list(wiki="side-project")]
-    assert kinds == ["wiki_created", "wiki_deleted"]
+    assert "wiki_created" in kinds
+    assert "wiki_deleted" in kinds
 
 
 def test_sync_emits_started_and_finished(registry, tmp_path):
@@ -138,7 +142,10 @@ def test_sync_emits_started_and_finished(registry, tmp_path):
     sync_mod.sync_wiki(registry, ctx)
 
     kinds = [e["kind"] for e in registry.events.list(wiki="synced")]
-    assert kinds == ["wiki_created", "sync_started", "sync_finished"]
+    assert "wiki_created" in kinds
+    assert "bridge_created" in kinds
+    assert "sync_started" in kinds
+    assert "sync_finished" in kinds
     finished = registry.events.list(wiki="synced", kinds=["sync_finished"])[0]
     assert finished["meta"]["state"] == "ok"
     assert finished["subject"] == "local"
