@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from synapse.graph.indexer import Indexer
 from synapse.ingest.extract import has_extractor
 from synapse.storage.db import connect
 from synapse.storage.repos import SourceFile, SourceFileRepo
+from synapse.wikis.librarian import LibrarianQueue
+from synapse.wikis.meta import WikiRecord
+from synapse.wikis.registry import WikiContext, WikiRegistry, _build_repos
 from synapse.wikis.sources import (
     file_note_path,
     is_excluded,
     parse_gitignore,
     ref_id_for,
+    reconcile_source,
 )
+
+from .conftest import FakeEmbeddings
 
 _DIM = 16
 
@@ -121,3 +134,190 @@ def test_is_excluded_defaults_hidden_and_globs():
     # include list (when non-empty) must match the full rel path
     assert is_excluded("docs/readme.txt", include=["src/*"])
     assert not is_excluded("src/app.py", include=["src/*"])
+
+
+# ------------------------------------------------- Task 14: reconcile
+def _hand_ctx(cfg, rec, vault, refs):
+    """A hand-built WikiContext (in-memory DB) — bypasses registry._paths_for
+    so reconcile mechanics are testable independent of the Task 15 vault guard."""
+    conn = connect(":memory:", dimension=_DIM)
+    repos = _build_repos(conn)
+    vault.mkdir(parents=True, exist_ok=True)
+    refs.mkdir(parents=True, exist_ok=True)
+    indexer = Indexer(
+        notes=repos.notes, edges=repos.edges, embeddings=FakeEmbeddings(),
+        vault_root=vault, semantic_threshold=0.5, semantic_top_k=6,
+    )
+    return WikiContext(
+        id=rec.id, record=rec, cfg=cfg, conn=conn, repos=repos, indexer=indexer,
+        recall_engine=None, ingestor=None, vault_root=vault, refs_dir=refs,
+    )
+
+
+@pytest.fixture
+def source_env(cfg, tmp_path):
+    """A local source-mode wiki: src dir + registry + hand-built context."""
+    src = tmp_path / "srcdir"
+    src.mkdir()
+    reg = WikiRegistry(cfg, FakeEmbeddings(), None)
+    rec = WikiRecord(
+        id="code", name="Code", sync_type="local",
+        sync_config={"path": str(src), "mode": "source"},
+    )
+    reg.meta.upsert_wiki(rec)
+    ctx = _hand_ctx(
+        cfg, rec,
+        tmp_path / "wikis" / "code" / "vault",
+        tmp_path / "wikis" / "code" / "refs",
+    )
+    reg.contexts["code"] = ctx
+    yield SimpleNamespace(reg=reg, ctx=ctx, src=src)
+    ctx.conn.close()
+
+
+def test_reconcile_new_files(source_env):
+    (source_env.src / "hello.txt").write_text("hello world", encoding="utf-8")
+    sub = source_env.src / "src"
+    sub.mkdir()
+    (sub / "Main.PY").write_text("print('hi')", encoding="utf-8")
+
+    stats = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats == {"new": 2, "changed": 0, "removed": 0, "skipped": 0}
+
+    rows = {sf.path: sf for sf in source_env.ctx.repos.sources.list()}
+    assert set(rows) == {"hello.txt", "src/Main.PY"}
+    rid = ref_id_for("code", "hello.txt")
+    assert rows["hello.txt"].ref_id == rid
+    assert rows["hello.txt"].state == "active"
+    assert rows["hello.txt"].content_hash == hashlib.sha256(b"hello world").hexdigest()
+
+    # original stored + reference note written and indexed
+    assert (source_env.ctx.refs_dir / f"{rid}__hello.txt").read_bytes() == b"hello world"
+    ref_note = (source_env.ctx.vault_root / "refs" / f"{rid}.md").read_text(encoding="utf-8")
+    assert "source_path: hello.txt" in ref_note
+    assert "kind: reference" in ref_note
+    note = source_env.ctx.repos.notes.get_by_path(f"refs/{rid}.md")
+    assert note is not None and note.kind == "reference"
+
+    # extract tasks enqueued with the full payload contract
+    queue = LibrarianQueue(source_env.reg.meta.conn)
+    tasks = [t for t in queue.list("code") if t["task_type"] == "extract"]
+    assert len(tasks) == 2
+    payload = next(t["payload"] for t in tasks if t["payload"]["source_path"] == "hello.txt")
+    assert payload["ref_id"] == rid
+    assert payload["download_url"] == f"/files/{rid}__hello.txt"
+    assert payload["media_hint"] == "text"
+    assert payload["text_excerpt"].startswith("hello world")
+    assert payload["note_path"] == "files/hello-txt.md"
+    assert payload["attempts"] == 0
+
+    # events
+    kinds = [e["kind"] for e in source_env.reg.events.list(wiki="code")]
+    assert kinds.count("file_ingested") == 2
+
+    # second pass is a no-op
+    stats2 = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats2 == {"new": 0, "changed": 0, "removed": 0, "skipped": 0}
+
+
+def test_reconcile_changed_and_removed(source_env):
+    f = source_env.src / "a.txt"
+    f.write_text("v1", encoding="utf-8")
+    reconcile_source(source_env.reg, source_env.ctx)
+
+    f.write_text("v2 now longer", encoding="utf-8")
+    stats = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats["changed"] == 1 and stats["new"] == 0
+    row = source_env.ctx.repos.sources.get("a.txt")
+    assert row.content_hash == hashlib.sha256(b"v2 now longer").hexdigest()
+    stored = source_env.ctx.refs_dir / f"{row.ref_id}__a.txt"
+    assert stored.read_bytes() == b"v2 now longer"
+    queue = LibrarianQueue(source_env.reg.meta.conn)
+    extracts = [t for t in queue.list("code") if t["task_type"] == "extract"]
+    assert len(extracts) == 2  # one for the new file, one for the change
+
+    f.unlink()
+    stats = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats["removed"] == 1
+    row = source_env.ctx.repos.sources.get("a.txt")
+    assert row.state == "deleted_upstream"
+    # nothing destroyed: stored original + reference note survive
+    assert stored.exists()
+    assert (source_env.ctx.vault_root / "refs" / f"{row.ref_id}.md").exists()
+    kinds = [e["kind"] for e in source_env.reg.events.list(wiki="code")]
+    assert "file_updated" in kinds and "file_removed" in kinds
+
+
+def test_reconcile_skips_binaries_and_size_cap(source_env, monkeypatch):
+    import synapse.wikis.sources as sources_mod
+
+    monkeypatch.setattr(sources_mod, "MAX_FILE_BYTES", 8)
+
+    blob = source_env.src / "model.dat"
+    blob.write_bytes(b"\x00\x01\x02")  # binary, no extractor, under cap
+    big = source_env.src / "big.txt"
+    big.write_text("0123456789ABCDEF", encoding="utf-8")  # 16 bytes > cap 8
+
+    stats = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats["skipped"] == 2 and stats["new"] == 0
+
+    rows = {sf.path: sf for sf in source_env.ctx.repos.sources.list()}
+    assert rows["model.dat"].state == "skipped"
+    assert rows["big.txt"].state == "skipped"
+    # binary within the cap still gets a stored original + reference note
+    rid = rows["model.dat"].ref_id
+    assert (source_env.ctx.refs_dir / f"{rid}__model.dat").exists()
+    assert (source_env.ctx.vault_root / "refs" / f"{rid}.md").exists()
+    # over-cap file gets neither (bytes never read)
+    big_rid = rows["big.txt"].ref_id
+    assert not (source_env.ctx.refs_dir / f"{big_rid}__big.txt").exists()
+    assert rows["big.txt"].content_hash == ""
+    # neither produced an extract task
+    queue = LibrarianQueue(source_env.reg.meta.conn)
+    assert [t for t in queue.list("code") if t["task_type"] == "extract"] == []
+
+
+def test_reconcile_batch_cap_defers_remainder(source_env, monkeypatch):
+    import synapse.wikis.sources as sources_mod
+
+    monkeypatch.setattr(sources_mod, "BATCH_CAP", 3)
+    for i in range(5):
+        (source_env.src / f"f{i}.txt").write_text(f"file {i}", encoding="utf-8")
+
+    stats = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats["new"] == 3
+    ev = source_env.reg.events.list(wiki="code", kinds=["sync_finished"])
+    assert len(ev) == 1
+    assert "deferred" in ev[-1]["line"]
+
+    stats2 = reconcile_source(source_env.reg, source_env.ctx)
+    assert stats2["new"] == 2
+    assert len(source_env.ctx.repos.sources.list()) == 5
+
+
+def test_reconcile_git_source_honors_gitignore(cfg, tmp_path):
+    # git-type wiki: the scan dir is the staging dir under cfg.wikis.root,
+    # no git binary needed — we hand-place files where the pull would land.
+    reg = WikiRegistry(cfg, FakeEmbeddings(), None)
+    rec = WikiRecord(
+        id="repo", name="Repo", sync_type="git",
+        sync_config={"url": "https://example.invalid/r.git", "mode": "source"},
+    )
+    reg.meta.upsert_wiki(rec)
+    staging = Path(cfg.wikis.root) / "repo" / "source"
+    staging.mkdir(parents=True)
+    (staging / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (staging / "app.py").write_text("print('x')", encoding="utf-8")
+    (staging / "debug.log").write_text("noise", encoding="utf-8")
+
+    ctx = _hand_ctx(
+        cfg, rec,
+        tmp_path / "wikis" / "repo" / "vault",
+        tmp_path / "wikis" / "repo" / "refs",
+    )
+    reg.contexts["repo"] = ctx
+
+    stats = reconcile_source(reg, ctx)
+    assert stats["new"] == 1  # app.py only; debug.log gitignored, .gitignore hidden
+    assert [sf.path for sf in ctx.repos.sources.list()] == ["app.py"]
+    ctx.conn.close()
