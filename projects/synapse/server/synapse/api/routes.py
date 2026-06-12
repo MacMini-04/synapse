@@ -225,7 +225,8 @@ def _note_event(request: Request, ctx, wiki: str, kind: str, rel_path: str) -> N
         return
     try:
         verb = kind.split("_", 1)[1]
-        reg.events.emit(wiki, kind, f"note {verb}: {rel_path}", subject=rel_path)
+        reg.events.emit(wiki, kind, f"note {verb}: {rel_path}", subject=rel_path,
+                        meta={"note_id": note_id_for(rel_path)})
         from ..wikis.indexnotes import regenerate_index
 
         with ctx.sync_lock:

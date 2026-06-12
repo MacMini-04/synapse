@@ -583,3 +583,21 @@ def test_upload_extract_e2e_with_fake_agent(no_llm_client):
     notes = no_llm_client.get("/api/notes", headers=AUTH).json()
     hit = next(n for n in notes if n["path"] == note_path)
     assert hit["kind"] == "note"
+
+
+def test_task_completed_event_carries_note_ids(client):
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "glow.md", "content": "# Glow\n\nbody"}
+    ).json()
+    client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "glow.md"}},
+    )
+    t = client.get("/api/librarian/tasks?types=tag&agent=glow", headers=AUTH).json()["task"]
+    client.post(f"/api/librarian/complete/{t['id']}", headers=AUTH,
+                json={"result": {"tags": ["lit"]}})
+    events = client.app.state.registry.events.list(wiki="default", kinds=["task_completed"])
+    assert any(
+        e["subject"] == t["id"] and (e.get("meta") or {}).get("note_ids") == [note["id"]]
+        for e in events
+    )

@@ -14,7 +14,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from ..wikis.librarian import requeue_extract
+from ..wikis.librarian import requeue_extract, task_note_ids
 from ..wikis.results import RESULT_CONTRACTS, ResultError, apply_result
 from .auth import require_token
 
@@ -141,6 +141,7 @@ def complete_task(request: Request, task_id: str, body: CompleteRequest) -> dict
     _emit_event(
         request, task["wiki_id"], "task_completed",
         f"{task['task_type']} task completed", actor=actor, subject=task_id,
+        meta={"note_ids": task_note_ids(task)},
     )
     return {"task": done, "applied": applied}
 

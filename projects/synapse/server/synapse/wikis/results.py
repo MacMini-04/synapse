@@ -247,7 +247,7 @@ def _apply_summarize(registry, ctx, task: dict, result: dict) -> dict:
     post.content = upsert_section(post.content, SUMMARY_HEADING, summary)
     _save(ctx, abs_path, post)
     _emit(registry, ctx.id, "note_updated", f"summary written for {note.rel_path}",
-          actor=_actor(task), subject=note.rel_path)
+          actor=_actor(task), subject=note.rel_path, meta={"note_id": note.id})
     return {"note_id": note.id, "summary": summary}
 
 
@@ -262,7 +262,7 @@ def _apply_tag(registry, ctx, task: dict, result: dict) -> dict:
     post.metadata["tags"] = merged
     _save(ctx, abs_path, post)
     _emit(registry, ctx.id, "note_updated", f"tags updated for {note.rel_path}",
-          actor=_actor(task), subject=note.rel_path)
+          actor=_actor(task), subject=note.rel_path, meta={"note_id": note.id})
     return {"note_id": note.id, "tags": merged}
 
 
@@ -281,7 +281,7 @@ def _apply_link(registry, ctx, task: dict, result: dict) -> dict:
     post.content = upsert_section(post.content, RELATED_HEADING, lines)
     _save(ctx, abs_path, post)
     _emit(registry, ctx.id, "note_updated", f"related links added to {note.rel_path}",
-          actor=_actor(task), subject=note.rel_path)
+          actor=_actor(task), subject=note.rel_path, meta={"note_id": note.id})
     return {"note_id": note.id, "links": links}
 
 
@@ -367,7 +367,8 @@ def _apply_extract(registry, ctx, task: dict, result: dict) -> dict:
     _emit(registry, ctx.id, kind_event,
           f"file note {'updated' if existed else 'created'}: {rel}",
           actor=_actor(task), subject=rel,
-          meta={"ref_id": ref_id.strip(), "concepts": len(created) + len(appended)})
+          meta={"ref_id": ref_id.strip(), "note_id": note_id_for(rel),
+                "concepts": len(created) + len(appended)})
     return {
         "note_id": note_id_for(rel), "note_path": rel,
         "created": created, "appended": appended, "errors": errors,

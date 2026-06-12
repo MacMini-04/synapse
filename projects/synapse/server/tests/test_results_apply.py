@@ -323,3 +323,21 @@ def test_fake_agent_canned_results_satisfy_apply_layer(env):
         task = _task(task_type, {"note_id": nid, "path": "c.md"})
         applied = apply_result(env.registry, env.ctx, task, _canned_result(task))
         assert applied["note_id"] == nid
+
+
+def test_apply_tag_event_carries_note_id(env):
+    nid = _write_note(env.ctx, "glow.md", "# Glow\n\nbody\n")
+    apply_result(env.registry, env.ctx,
+                 _task("tag", {"note_id": nid, "path": "glow.md"}),
+                 {"tags": ["lit"]})
+    events = env.registry.events.list(wiki="default", kinds=["note_updated"])
+    assert any((e.get("meta") or {}).get("note_id") == nid for e in events)
+
+
+def test_apply_extract_event_carries_note_id(env):
+    payload = {"ref_id": "abc123def456", "note_path": "files/glow.md"}
+    apply_result(env.registry, env.ctx, _task("extract", payload),
+                 {"title": "t", "body": "b"})
+    events = env.registry.events.list(wiki="default", kinds=["note_created"])
+    evt = next(e for e in events if e["subject"] == "files/glow.md")
+    assert evt["meta"]["note_id"] == note_id_for("files/glow.md")

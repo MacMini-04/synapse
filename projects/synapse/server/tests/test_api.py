@@ -179,3 +179,11 @@ def test_recall_response_carries_sources_and_scope(client):
     assert s["original_name"] == "ideas.txt"
     assert s["download_url"].startswith("/files/")
     assert s["source_path"] is None
+
+
+def test_note_crud_event_carries_note_id(client):
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "glow-crud.md", "content": "# Glow\nBody."}
+    ).json()
+    feed = client.get("/api/events?kinds=note_created", headers=AUTH).json()["events"]
+    assert any((e.get("meta") or {}).get("note_id") == note["id"] for e in feed)
