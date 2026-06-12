@@ -366,7 +366,7 @@ def test_create_source_wiki_local_runs_initial_reconcile(client, tmp_path):
     notes = client.get("/api/notes?wiki=project", headers=AUTH).json()
     refs = [n for n in notes if n["kind"] == "reference"]
     assert len(refs) == 2  # main.py + notes.txt; junk.log excluded
-    assert len(notes) == 2
+    assert len(notes) == 3  # 2 refs + index note
 
     # The vault is NOT the source dir: nothing was written into it.
     assert not any(p.suffix == ".md" for p in src.iterdir())

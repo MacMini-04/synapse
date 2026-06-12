@@ -201,7 +201,7 @@ def enqueue_after_ingest(queue: LibrarianQueue, wiki_id: str, summary, repos) ->
             paths.append(ref_path)
         for rel_path in paths:
             note = repos.notes.get(note_id_for(rel_path))
-            if note is None:
+            if note is None or note.kind == "index":
                 continue
             snippet = (note.content or "")[:280]
             if note.kind == "reference":

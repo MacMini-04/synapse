@@ -348,4 +348,7 @@ def reconcile_source(registry, ctx) -> dict:
             invalidate_graph()
         except Exception:  # noqa: BLE001
             log.exception("post-reconcile edge rebuild failed for wiki %r", ctx.id)
+    from . import indexnotes
+
+    indexnotes.regenerate_index(registry, ctx)
     return stats

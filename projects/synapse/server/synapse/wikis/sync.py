@@ -161,14 +161,14 @@ def sync_wiki(registry, ctx) -> dict:
         source_mode = (rec.sync_config or {}).get("mode") == "source"
         stats = None
         if source_mode:
+            from .indexnotes import regenerate_index
             from .sources import reconcile_source, scan_dir_for
 
             status = pull(rec, scan_dir_for(registry, ctx))
             if status.get("state") == "ok":
                 try:
                     stats = reconcile_source(registry, ctx)
-                    # Phase 4 (wikis/indexnotes.py) adds here:
-                    #   regenerate_index(registry, ctx)
+                    regenerate_index(registry, ctx)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("source reconcile failed for wiki %r", ctx.id)
                     status = _err(f"reconcile failed: {exc}")
