@@ -134,11 +134,19 @@ def test_apply_link_rejects_unknown_note_path(env):
 
 
 # ------------------------------------------------- not-yet-available handlers
-@pytest.mark.parametrize("task_type", ["enrich_index", "bridge", "digest", "curate"])
+@pytest.mark.parametrize("task_type", ["bridge", "digest", "curate"])
 def test_phase4_handlers_not_yet_available(env, task_type):
     task = _task(task_type, {})
     with pytest.raises(ResultError, match="not yet available"):
         apply_result(env.registry, env.ctx, task, {"anything": True})
+
+
+def test_apply_enrich_index_rejects_bad_schema(env):
+    task = _task("enrich_index", {})
+    with pytest.raises(ResultError, match="overview"):
+        apply_result(env.registry, env.ctx, task, {"anything": True})
+    with pytest.raises(ResultError, match="entries"):
+        apply_result(env.registry, env.ctx, task, {"overview": "ok", "entries": ["x"]})
 
 
 # ---------------------------------------------------------------- legacy

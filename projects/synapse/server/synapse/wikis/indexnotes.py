@@ -16,6 +16,7 @@ import time
 import yaml
 
 from ..graph.graph import invalidate as invalidate_graph
+from ..storage.repos import note_id_for
 
 log = logging.getLogger(__name__)
 
@@ -162,5 +163,106 @@ def regenerate_index(registry, ctx) -> None:
                 f"index listing regenerated for {ctx.id}",
                 subject=INDEX_PATH,
             )
+        _enqueue_enrichment_if_needed(registry, ctx, new_text)
     except Exception:  # noqa: BLE001
         log.exception("index regeneration failed for wiki %r", ctx.id)
+
+
+_ENRICH_ENTRY_RE = re.compile(r"^- \*\*(.+?)\*\* — (.*)$")
+
+
+def _enrichment_region(text: str) -> str:
+    m = re.search(
+        re.escape(ENRICH_START) + r"(.*?)" + re.escape(ENRICH_END), text, re.DOTALL
+    )
+    return m.group(1) if m else ""
+
+
+def _enrichment_entries(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in _enrichment_region(text).splitlines():
+        m = _ENRICH_ENTRY_RE.match(line.strip())
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def _enrichment_overview(text: str) -> str:
+    for line in _enrichment_region(text).splitlines():
+        s = line.strip()
+        if s and not s.startswith("- **"):
+            return s
+    return ""
+
+
+def merge_enrichment(registry, ctx, overview: str, entries: dict[str, str]) -> None:
+    """Merge agent enrichment into ``index.md`` by entry key.
+
+    Existing one-liners survive unless the agent re-supplies their key; the
+    overview is replaced only when a non-empty one is given. The listing
+    region is never touched. Callers hold ``ctx.sync_lock``.
+    """
+    abs_path = ctx.vault_root / INDEX_PATH
+    if abs_path.exists():
+        text = abs_path.read_text(encoding="utf-8")
+    else:
+        rec = registry.meta.get_wiki(ctx.id) or ctx.record
+        text = _index_skeleton(rec.name)
+    merged = _enrichment_entries(text)
+    merged.update(entries or {})
+    final_overview = (overview or "").strip() or _enrichment_overview(text)
+    lines: list[str] = []
+    if final_overview:
+        lines += [final_overview, ""]
+    lines += [f"- **{key}** — {merged[key]}" for key in sorted(merged)]
+    new_text = _replace_region(text, ENRICH_START, ENRICH_END, "\n".join(lines))
+    if new_text == text:
+        return
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(new_text, encoding="utf-8")
+    ctx.indexer.index_file(abs_path)
+    invalidate_graph()
+    registry.events.emit(
+        ctx.id,
+        "index_updated",
+        f"index enrichment merged for {ctx.id}",
+        subject=INDEX_PATH,
+    )
+
+
+def _listing_entries(ctx) -> list[dict]:
+    entries = [{"key": r["path"], "title": r["path"]} for r in _source_rows(ctx)]
+    entries += [
+        {"key": n.rel_path, "title": n.title or n.rel_path}
+        for n in _concept_notes(ctx)
+    ]
+    return entries
+
+
+def _enqueue_enrichment_if_needed(registry, ctx, text: str) -> None:
+    """Queue one ``enrich_index`` task while listing entries lack one-liners.
+
+    Debounced by ``enqueue_if_absent`` keyed on the index note id: at most one
+    open enrich_index task per wiki, re-queued only after the previous one
+    completes and gaps remain. Never raises.
+    """
+    try:
+        entries = _listing_entries(ctx)
+        have = set(_enrichment_entries(text))
+        missing = [e for e in entries if e["key"] not in have]
+        if not missing:
+            return
+        from .librarian import LibrarianQueue
+
+        queue = LibrarianQueue(
+            registry.meta.conn, registry.cfg.librarian.claim_timeout_seconds
+        )
+        note_id = note_id_for(INDEX_PATH)
+        queue.enqueue_if_absent(
+            ctx.id,
+            "enrich_index",
+            note_id,
+            {"note_id": note_id, "path": INDEX_PATH, "entries": missing},
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("enrich_index enqueue failed for wiki %r", ctx.id)

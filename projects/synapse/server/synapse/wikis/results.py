@@ -373,6 +373,23 @@ def _apply_extract(registry, ctx, task: dict, result: dict) -> dict:
     }
 
 
+def _apply_enrich_index(registry, ctx, task: dict, result: dict) -> dict:
+    overview = result.get("overview")
+    entries = result.get("entries")
+    if not isinstance(overview, str):
+        raise ResultError("enrich_index result needs a string 'overview'")
+    if not isinstance(entries, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in entries.items()
+    ):
+        raise ResultError(
+            "enrich_index result needs 'entries' mapping entry key -> one-liner"
+        )
+    from .indexnotes import merge_enrichment
+
+    merge_enrichment(registry, ctx, overview, entries)
+    return {"entries_merged": len(entries)}
+
+
 def _not_yet_available(task_type: str):
     """Placeholder until the master-librarian phase lands these handlers."""
 
@@ -382,13 +399,16 @@ def _not_yet_available(task_type: str):
     return handler
 
 
+# Applies that mutate notes refresh the wiki's index listing (spec §5.3).
+_INDEX_REFRESH_TYPES = frozenset({"summarize", "tag", "link", "extract"})
+
 _HANDLERS = {
     "summarize": _apply_summarize,
     "tag": _apply_tag,
     "link": _apply_link,
     "extract": _apply_extract,
-    # Master-librarian handlers arrive in a later phase (Phase 4):
-    "enrich_index": _not_yet_available("enrich_index"),
+    "enrich_index": _apply_enrich_index,
+    # Remaining master-librarian handlers arrive in Task 21:
     "bridge": _not_yet_available("bridge"),
     "digest": _not_yet_available("digest"),
     "curate": _not_yet_available("curate"),
@@ -409,4 +429,9 @@ def apply_result(registry, ctx, task: dict, result: dict) -> dict:
         # Legacy/unknown task types (e.g. "ingest"): store the result verbatim.
         return {"stored": True}
     with ctx.sync_lock:
-        return handler(registry, ctx, task, result)
+        applied = handler(registry, ctx, task, result)
+        if task.get("task_type") in _INDEX_REFRESH_TYPES:
+            from .indexnotes import regenerate_index
+
+            regenerate_index(registry, ctx)
+    return applied
