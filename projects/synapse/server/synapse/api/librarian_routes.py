@@ -6,7 +6,9 @@ pending task) and report back via ``POST /api/librarian/complete/{task_id}``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -53,15 +55,33 @@ class CompleteRequest(BaseModel):
 
 
 @router.get("/tasks")
-def poll_task(
+async def poll_task(
     request: Request,
     wiki: Optional[str] = Query(default=None, description="restrict to one wiki"),
     agent: str = Query(default="anonymous", description="agent identifier"),
     types: Optional[str] = Query(default=None, description="comma-separated task types"),
+    wait: int = Query(default=0, ge=0,
+                      description="long-poll seconds (clamped to 60); 0 returns immediately"),
 ) -> dict:
-    """Claim and return the next pending task (oldest first), or ``{"task": null}``."""
+    """Claim and return the next pending task (oldest first), or ``{"task": null}``.
+
+    With ``wait > 0`` the request is held for up to ``wait`` seconds (max 60),
+    re-checking the queue once per second, so agents do not hammer the server.
+    Tests use ``wait=0`` (the default) — the suite never sleeps here.
+    """
     type_list = [t.strip() for t in types.split(",") if t.strip()] if types else None
-    task = _queue(request).claim_next(wiki_id=wiki, agent=agent, types=type_list)
+    queue = _queue(request)
+    deadline = time.monotonic() + min(wait, 60)
+    task = queue.claim_next(wiki_id=wiki, agent=agent, types=type_list)
+    while task is None and time.monotonic() < deadline:
+        await asyncio.sleep(1.0)
+        task = queue.claim_next(wiki_id=wiki, agent=agent, types=type_list)
+    if task is not None:
+        _emit_event(
+            request, task["wiki_id"], "task_claimed",
+            f"{task['task_type']} task claimed by {agent}",
+            actor=f"agent:{agent}", subject=task["id"],
+        )
     return {"task": task}
 
 

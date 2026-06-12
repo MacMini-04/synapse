@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -471,3 +472,31 @@ def test_enqueue_emits_task_queued_event(client):
     hit = next(e for e in feed if e["subject"] == task_id)
     assert hit["wiki_id"] == "default"
     assert hit["line"] == "queued digest for default"
+
+
+def test_poll_wait_returns_task_without_sleeping(client):
+    client.post("/api/librarian/tasks", headers=AUTH,
+                json={"task_type": "digest", "payload": {}})
+    t0 = time.monotonic()
+    r = client.get("/api/librarian/tasks?wait=60", headers=AUTH)
+    assert r.json()["task"] is not None
+    assert time.monotonic() - t0 < 0.5  # no sleep when a task is waiting
+
+
+def test_poll_wait_times_out_after_wait_seconds(client):
+    t0 = time.monotonic()
+    r = client.get("/api/librarian/tasks?wait=1", headers=AUTH)
+    assert r.json() == {"task": None}
+    assert time.monotonic() - t0 >= 0.9  # held the request ~1s
+
+
+def test_poll_wait_rejects_negative(client):
+    assert client.get("/api/librarian/tasks?wait=-1", headers=AUTH).status_code == 422
+
+
+def test_claim_emits_task_claimed_event(client):
+    client.post("/api/librarian/tasks", headers=AUTH,
+                json={"task_type": "digest", "payload": {}})
+    t = client.get("/api/librarian/tasks?agent=evt2", headers=AUTH).json()["task"]
+    events = client.app.state.registry.events.list(wiki="default", kinds=["task_claimed"])
+    assert any(e["subject"] == t["id"] for e in events)
