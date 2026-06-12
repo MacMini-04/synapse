@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
+from ..activation.constellation import constellation_recall
 from ..activation.learning import apply_outcome
 from ..graph.graph import build_graph, invalidate as invalidate_graph
 from ..ingest.pipeline import ingest_upload
@@ -445,10 +446,36 @@ def _recall_response(res) -> RecallResponse:
     )
 
 
-def _run_recall_or_500(request: Request, wiki: str, query: str, **kwargs):
+_SCOPES = ("auto", "local", "all")
+
+
+def _recall_with_scope(request: Request, wiki: str, query: str, scope: str, **kwargs):
+    """Local-first recall with constellation escalation (spec §5.6).
+
+    local -> cluster only. all -> merged constellation only. auto -> local
+    first, escalating when the local result is weak (top activation below
+    cfg.recall.escalation.min_confidence, or fewer than min_results nodes).
+    Legacy single-wiki boots (no registry) always answer locally.
+    """
+    reg = getattr(request.app.state, "registry", None)
+    if scope == "all" and reg is not None:
+        return constellation_recall(reg, query, **kwargs)
+    st = _ctx(request, wiki)
+    res = st.recall_engine.run(query, vault_root=st.vault_root, **kwargs)
+    if scope != "auto" or reg is None:
+        return res
+    esc = request.app.state.cfg.recall.escalation
+    top = max((h.activation for h in res.nodes), default=0.0)
+    if top < float(esc.min_confidence) or len(res.nodes) < int(esc.min_results):
+        return constellation_recall(reg, query, **kwargs)
+    return res
+
+
+def _run_recall_or_500(request: Request, wiki: str, query: str, *, scope: str = "auto", **kwargs):
+    if scope not in _SCOPES:
+        raise HTTPException(status_code=400, detail="invalid scope (use auto|local|all)")
     try:
-        st = _ctx(request, wiki)
-        return st.recall_engine.run(query, vault_root=st.vault_root, **kwargs)
+        return _recall_with_scope(request, wiki, query, scope, **kwargs)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -459,7 +486,7 @@ def _run_recall_or_500(request: Request, wiki: str, query: str, **kwargs):
 @router.post("/recall", response_model=RecallResponse)
 def run_recall(request: Request, body: RecallRequest, wiki: str = WIKI_PARAM) -> RecallResponse:
     res = _run_recall_or_500(
-        request, wiki, body.query,
+        request, wiki, body.query, scope=body.scope,
         max_nodes=body.max_nodes, max_tokens=body.max_tokens, recency_boost=body.recency_boost,
     )
     return _recall_response(res)
@@ -472,11 +499,14 @@ def get_recall(
     max_nodes: Optional[int] = None,
     max_tokens: Optional[int] = None,
     format: str = Query("json", description="'json' (default) or 'markdown'"),
+    scope: str = Query("auto", description="'auto' (local-first), 'local', or 'all' (constellation)"),
     wiki: str = WIKI_PARAM,
 ):
     """Agent-friendly GET retrieval. ``?format=markdown`` returns the assembled
     knowledge as plain text, ready to drop straight into an agent's context."""
-    res = _run_recall_or_500(request, wiki, q, max_nodes=max_nodes, max_tokens=max_tokens, recency_boost=True)
+    res = _run_recall_or_500(
+        request, wiki, q, scope=scope, max_nodes=max_nodes, max_tokens=max_tokens, recency_boost=True
+    )
     if format == "markdown":
         return PlainTextResponse(res.markdown)
     return _recall_response(res)

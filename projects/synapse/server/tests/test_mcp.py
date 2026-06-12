@@ -3,6 +3,7 @@ from pathlib import Path
 from synapse.activation.recall import RecallEngine
 from synapse.ingest.ingestor import Ingestor
 from synapse.mcp_server.server import Deps, build_mcp_server, get_tool_fn
+from synapse.wikis.registry import WikiRegistry
 
 from .conftest import FakeAnthropic
 
@@ -57,3 +58,33 @@ def test_recall_returns_sources_and_scope(repos, indexer, embeddings, cfg, vault
         "ref_id", "original_name", "source_path", "download_url", "reference_note",
     }
     assert hit.sources[0]["download_url"].startswith("/files/")
+
+
+def test_recall_scope_all_merges_wikis(embeddings, cfg, vault, tmp_path):
+    reg = WikiRegistry(cfg, embeddings, None)
+    reg.load()
+    try:
+        harbor = reg.create(None, "Harbor")
+        (harbor.vault_root / "k.md").write_text(
+            "# Ketch\nA ketch is a sailing boat with two masts.", encoding="utf-8"
+        )
+        harbor.indexer.scan_vault()
+        default = reg.default
+        deps = Deps(
+            cfg=cfg, repos=default.repos, indexer=default.indexer,
+            recall_engine=default.recall_engine, ingestor=None,
+            vault_root=default.vault_root, refs_dir=default.refs_dir,
+            registry=reg,
+        )
+        mcp = build_mcp_server(deps)
+        recall = get_tool_fn(mcp, "recall")
+
+        merged = recall(query="sailing ketch", scope="all")
+        assert merged.scope == "constellation"
+        assert any(n.id.startswith("harbor:") for n in merged.nodes)
+
+        local = recall(query="sailing ketch", scope="local")
+        assert local.scope == "local"
+        assert all(":" not in n.id for n in local.nodes)
+    finally:
+        reg.stop_all()

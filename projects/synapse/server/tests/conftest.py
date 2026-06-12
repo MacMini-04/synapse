@@ -147,4 +147,8 @@ def cfg(vault, tmp_path) -> SynapseConfig:
     c.wikis.root = str(tmp_path / "wikis")
     c.wikis.sync_interval_seconds = 999999  # no background sync churn in tests
     c.activation.threshold = 0.05  # easier firing for the tiny test graphs
+    # Tiny test graphs always return < 3 nodes, which would auto-escalate every
+    # recall to the constellation; tests opt in via pinned thresholds instead.
+    c.recall.escalation.min_confidence = 0.0
+    c.recall.escalation.min_results = 0
     return c

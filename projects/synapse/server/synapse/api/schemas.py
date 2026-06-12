@@ -82,6 +82,7 @@ class RecallRequest(BaseModel):
     max_nodes: Optional[int] = None
     max_tokens: Optional[int] = None
     recency_boost: bool = True  # boost recently created notes in seed selection
+    scope: str = "auto"  # "auto" (local-first) | "local" | "all" (constellation)
 
 
 class RecallNodeModel(BaseModel):

@@ -15,6 +15,7 @@ from typing import Any, List, Optional
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
+from ..activation.constellation import constellation_recall
 from ..activation.learning import apply_outcome
 from ..ingest.pipeline import ingest_upload
 from ..storage.repos import Note, note_id_for
@@ -85,13 +86,38 @@ def build_mcp_server(deps: Deps) -> FastMCP:
 
     @mcp.tool()
     def recall(
-        query: str, max_nodes: int = 12, max_tokens: int = 4000, wiki: str = "default"
+        query: str,
+        max_nodes: int = 12,
+        max_tokens: int = 4000,
+        wiki: str = "default",
+        scope: str = "auto",
     ) -> RecallOutput:
-        """Fire the network for `query` via spreading activation; return what lit up."""
+        """Fire the network for `query` via spreading activation; return what lit up.
+
+        scope: 'local' = this wiki only; 'all' = the merged constellation across
+        every wiki (bridges included); 'auto' = local first, escalating to the
+        constellation when the local result is weak (spec §5.6).
+        """
+        if scope not in ("auto", "local", "all"):
+            raise ValueError("scope must be one of: auto, local, all")
         ctx = _wiki_ctx(deps, wiki)
-        res = ctx.recall_engine.run(
-            query, max_nodes=max_nodes, max_tokens=max_tokens, vault_root=ctx.vault_root
-        )
+        if scope == "all" and deps.registry is not None:
+            res = constellation_recall(
+                deps.registry, query,
+                max_nodes=max_nodes, max_tokens=max_tokens, recency_boost=True,
+            )
+        else:
+            res = ctx.recall_engine.run(
+                query, max_nodes=max_nodes, max_tokens=max_tokens, vault_root=ctx.vault_root
+            )
+            if scope == "auto" and deps.registry is not None:
+                esc = deps.cfg.recall.escalation
+                top = max((h.activation for h in res.nodes), default=0.0)
+                if top < float(esc.min_confidence) or len(res.nodes) < int(esc.min_results):
+                    res = constellation_recall(
+                        deps.registry, query,
+                        max_nodes=max_nodes, max_tokens=max_tokens, recency_boost=True,
+                    )
         return RecallOutput(
             query_id=res.query_id,
             nodes=[

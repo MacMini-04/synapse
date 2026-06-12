@@ -140,8 +140,13 @@ class GraphEngine:
         self.recency_bias = self._load_recency()
 
         # --- Build per-type adjacency matrices --------------------------------
+        # Edge types outside the learned-gate vocabulary (e.g. cross-wiki
+        # "bridge" edges in constellation recall) still get an adjacency
+        # matrix; they spread through the default link gate via
+        # type_idx.get(etype, 0) in the step loop.
+        extra_types = sorted({e.edge_type for e in edges} - set(self.edge_types))
         self.adj_by_type: Dict[str, sparse.csr_matrix] = {}
-        for etype in self.edge_types:
+        for etype in self.edge_types + extra_types:
             rows, cols, data = [], [], []
             for e in edges:
                 if e.edge_type != etype:

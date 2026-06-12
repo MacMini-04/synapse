@@ -309,3 +309,17 @@ def test_recall_engine_plumbs_inhibition_config(vault, indexer, repos, embedding
     assert g.inhibition_top_fraction == 0.4
     assert g.inhibition_min_winners == 5
     assert g.inhibition_strength == 0.33
+
+
+def test_engine_builds_adjacency_for_unknown_edge_types():
+    np.random.seed(3)
+    notes = [_FakeNote("x"), _FakeNote("y")]
+    edges = [_FakeEdge("x", "y", 2.5, "bridge")]
+    engine = GraphEngine(
+        edges=edges, notes=notes, conn=_mem_conn(), dim=16,
+        num_heads=4, refractory_steps=0, hebbian_lr=0.0, weight_decay=0.0,
+    )
+    assert "bridge" in engine.adj_by_type
+    assert engine.adj_by_type["bridge"][0, 1] == 2.5
+    res = engine.run({"x": 1.0}, steps=2, query_vec=None, enable_hebbian=False)
+    assert res.final.get("y", 0.0) > 0.0  # activation crossed the bridge
