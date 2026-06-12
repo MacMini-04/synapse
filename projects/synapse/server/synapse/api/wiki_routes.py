@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..wikis import sources as sources_mod
 from ..wikis import sync as sync_mod
 from .auth import require_token
 
@@ -30,7 +31,10 @@ class SyncSpec(BaseModel):
     branch: Optional[str] = None    # git
     bucket: Optional[str] = None    # s3
     prefix: Optional[str] = None    # s3
-    push: bool = False              # git | s3
+    push: bool = False              # git | s3 (ignored in source mode)
+    mode: str = "vault"             # vault | source
+    include: list[str] = []         # source mode: only matching files tracked
+    exclude: list[str] = []         # source mode: matching files never tracked
 
     def config(self) -> dict:
         cfg = {
@@ -43,6 +47,12 @@ class SyncSpec(BaseModel):
         }
         if self.push:
             cfg["push"] = True
+        if self.mode != "vault":
+            cfg["mode"] = self.mode
+        if self.include:
+            cfg["include"] = list(self.include)
+        if self.exclude:
+            cfg["exclude"] = list(self.exclude)
         return cfg
 
 
@@ -71,6 +81,12 @@ def list_wikis(request: Request) -> list[dict]:
 @router.post("/wikis", status_code=201)
 def create_wiki(request: Request, body: WikiCreateRequest) -> dict:
     reg = _registry(request)
+    if body.sync.mode not in ("vault", "source"):
+        raise HTTPException(status_code=400, detail=f"unknown sync mode {body.sync.mode!r}")
+    if body.sync.mode == "source" and body.sync.type not in ("local", "git", "s3"):
+        raise HTTPException(
+            status_code=400, detail="source mode requires a local, git, or s3 sync source"
+        )
     try:
         ctx = reg.create(
             body.id, body.name, color=body.color,
@@ -80,6 +96,15 @@ def create_wiki(request: Request, body: WikiCreateRequest) -> dict:
         raise HTTPException(status_code=409, detail=f"wiki {exc} already exists")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    if body.sync.mode == "source":
+        # Initial reconcile. git/s3 content was already pulled into the staging
+        # dir by reg.create(); local scans the configured folder directly. The
+        # lock serializes against the background sync thread.
+        try:
+            with ctx.sync_lock:
+                sources_mod.reconcile_source(reg, ctx)
+        except Exception:  # noqa: BLE001
+            log.exception("initial source reconcile failed for wiki %r", ctx.id)
     return reg.wiki_json(ctx)
 
 

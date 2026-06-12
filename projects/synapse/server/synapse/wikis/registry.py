@@ -122,9 +122,10 @@ class WikiRegistry:
                 self.cfg.storage.db_path,
             )
         root = Path(self.cfg.wikis.root).expanduser().resolve() / rec.id
-        if rec.sync_type == "local":
+        if rec.sync_type == "local" and (rec.sync_config or {}).get("mode") != "source":
             vault = Path(rec.sync_config.get("path", root / "vault")).expanduser().resolve()
         else:
+            # Source mode: the synced tree is raw material, never the vault.
             vault = root / "vault"
         return vault, root / "refs", str(root / "synapse.db")
 
@@ -226,9 +227,15 @@ class WikiRegistry:
         # so creation errors surface immediately in sync_status.
         if sync_type in ("git", "s3"):
             from . import sync as sync_mod
+            from .sources import staging_dir
 
             vault_root, _, _ = self._paths_for(rec)
-            status = sync_mod.pull(rec, vault_root)
+            target = (
+                staging_dir(self.cfg, wid)
+                if sync_config.get("mode") == "source"
+                else vault_root
+            )
+            status = sync_mod.pull(rec, target)
             rec.sync_status = status
             self.meta.set_sync_status(wid, status)
 

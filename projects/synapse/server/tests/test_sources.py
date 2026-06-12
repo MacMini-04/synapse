@@ -8,8 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from fastapi.testclient import TestClient
+
 from synapse.graph.indexer import Indexer
 from synapse.ingest.extract import has_extractor
+from synapse.ingest.ingestor import Ingestor
 from synapse.storage.db import connect
 from synapse.storage.repos import SourceFile, SourceFileRepo
 from synapse.wikis.librarian import LibrarianQueue
@@ -23,9 +26,24 @@ from synapse.wikis.sources import (
     reconcile_source,
 )
 
-from .conftest import FakeEmbeddings
+import synapse.main as main
+
+from .conftest import FakeAnthropic, FakeEmbeddings
 
 _DIM = 16
+AUTH = {"Authorization": "Bearer change-me-local-token"}
+
+
+@pytest.fixture
+def client(cfg, monkeypatch):
+    monkeypatch.setattr(main, "get_provider", lambda _c: FakeEmbeddings())
+    monkeypatch.setattr(main, "_build_ingestor", lambda _c: Ingestor(FakeAnthropic(), "fake-model"))
+    app = main.create_app(cfg)
+    with TestClient(app) as c:
+        yield c
+
+
+# --------------------------------------------------- Task 12: ledger + repo
 
 
 # --------------------------------------------------- Task 12: ledger + repo
@@ -321,3 +339,62 @@ def test_reconcile_git_source_honors_gitignore(cfg, tmp_path):
     assert stats["new"] == 1  # app.py only; debug.log gitignored, .gitignore hidden
     assert [sf.path for sf in ctx.repos.sources.list()] == ["app.py"]
     ctx.conn.close()
+
+
+# ----------------------------------- Task 15: SyncSpec mode + create flow
+def test_create_source_wiki_local_runs_initial_reconcile(client, tmp_path):
+    src = tmp_path / "project"
+    src.mkdir()
+    (src / "main.py").write_text("print('hi')", encoding="utf-8")
+    (src / "notes.txt").write_text("design notes", encoding="utf-8")
+    (src / "junk.log").write_text("noise", encoding="utf-8")
+
+    r = client.post(
+        "/api/wikis", headers=AUTH,
+        json={"name": "Project", "sync": {
+            "type": "local", "path": str(src), "mode": "source", "exclude": ["*.log"],
+        }},
+    )
+    assert r.status_code == 201, r.text
+    w = r.json()
+    assert w["sync_config"]["mode"] == "source"
+    assert w["sync_config"]["exclude"] == ["*.log"]
+
+    # Initial reconcile ran: raw files became reference notes, not vault notes.
+    notes = client.get("/api/notes?wiki=project", headers=AUTH).json()
+    refs = [n for n in notes if n["kind"] == "reference"]
+    assert len(refs) == 2  # main.py + notes.txt; junk.log excluded
+    assert len(notes) == 2
+
+    # The vault is NOT the source dir: nothing was written into it.
+    assert not any(p.suffix == ".md" for p in src.iterdir())
+
+    # Extract tasks queued for the agent.
+    q = client.get("/api/librarian/queue?wiki=project", headers=AUTH).json()
+    types = [t["task_type"] for t in q["tasks"]]
+    assert types.count("extract") == 2
+
+
+def test_paths_for_source_mode_never_uses_sync_path_as_vault(cfg, tmp_path):
+    reg = WikiRegistry(cfg, FakeEmbeddings(), None)
+    src = tmp_path / "raw"
+    src.mkdir()
+    rec_vault = WikiRecord(id="v", name="V", sync_type="local",
+                           sync_config={"path": str(src)})
+    rec_source = WikiRecord(id="s", name="S", sync_type="local",
+                            sync_config={"path": str(src), "mode": "source"})
+    vault_v, _, _ = reg._paths_for(rec_vault)
+    vault_s, _, _ = reg._paths_for(rec_source)
+    assert vault_v == src.resolve()  # vault mode keeps the existing behavior
+    assert vault_s == Path(cfg.wikis.root).expanduser().resolve() / "s" / "vault"
+
+
+def test_create_wiki_rejects_bad_mode(client, tmp_path):
+    src = tmp_path / "d"
+    src.mkdir()
+    r = client.post("/api/wikis", headers=AUTH, json={
+        "name": "Bad", "sync": {"type": "local", "path": str(src), "mode": "weird"}})
+    assert r.status_code == 400
+    r2 = client.post("/api/wikis", headers=AUTH, json={
+        "name": "Bad2", "sync": {"type": "none", "mode": "source"}})
+    assert r2.status_code == 400
