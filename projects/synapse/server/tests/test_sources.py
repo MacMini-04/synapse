@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -398,3 +400,95 @@ def test_create_wiki_rejects_bad_mode(client, tmp_path):
     r2 = client.post("/api/wikis", headers=AUTH, json={
         "name": "Bad2", "sync": {"type": "none", "mode": "source"}})
     assert r2.status_code == 400
+
+
+def _git(*args, cwd=None):
+    subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(cwd or Path.home()),
+             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+             "GIT_COMMITTER_EMAIL": "t@t"},
+    )
+
+
+# ------------------------------------------- Task 16: sync_wiki source mode
+def _event_meta(e):
+    meta = e.get("meta")
+    return json.loads(meta) if isinstance(meta, str) else (meta or {})
+
+
+def test_sync_wiki_source_local_picks_up_changes(client, tmp_path):
+    src = tmp_path / "watched"
+    src.mkdir()
+    (src / "first.txt").write_text("first", encoding="utf-8")
+    r = client.post("/api/wikis", headers=AUTH, json={
+        "name": "Watched", "sync": {"type": "local", "path": str(src), "mode": "source"}})
+    assert r.status_code == 201, r.text
+
+    (src / "second.txt").write_text("second", encoding="utf-8")
+    r = client.post("/api/wikis/watched/sync", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["sync_status"]["state"] == "ok"
+
+    notes = client.get("/api/notes?wiki=watched", headers=AUTH).json()
+    refs = [n for n in notes if n["kind"] == "reference"]
+    assert len(refs) == 2
+
+    reg = client.app.state.registry
+    assert reg.events.list(wiki="watched", kinds=["sync_started"])
+    finished = reg.events.list(wiki="watched", kinds=["sync_finished"])
+    assert finished, "sync_finished event missing"
+    last = max(finished, key=lambda e: e["id"])
+    assert _event_meta(last)["stats"]["new"] == 1
+
+
+def test_sync_wiki_source_git_pulls_into_staging_and_never_pushes(client, tmp_path, cfg):
+    # Local bare repo as the remote — fully offline.
+    remote = tmp_path / "remote.git"
+    _git("init", "--bare", str(remote), cwd=tmp_path)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git("init", cwd=seed)
+    (seed / "app.py").write_text("print('one')", encoding="utf-8")
+    (seed / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (seed / "debug.log").write_text("noise", encoding="utf-8")
+    _git("add", "-A", cwd=seed)
+    _git("commit", "-m", "seed", cwd=seed)
+    _git("remote", "add", "origin", str(remote), cwd=seed)
+    _git("push", "origin", "HEAD:main", cwd=seed)
+
+    r = client.post("/api/wikis", headers=AUTH, json={
+        "name": "Repo Src",
+        "sync": {"type": "git", "url": str(remote), "branch": "main",
+                 "mode": "source", "push": True}})
+    assert r.status_code == 201, r.text
+    assert r.json()["sync_status"]["state"] == "ok", r.json()["sync_status"]
+
+    # Pull landed in the staging dir, not the vault.
+    staging = Path(cfg.wikis.root) / "repo-src" / "source"
+    vault = Path(cfg.wikis.root) / "repo-src" / "vault"
+    assert (staging / ".git").exists()
+    assert not (vault / ".git").exists()
+
+    notes = client.get("/api/notes?wiki=repo-src", headers=AUTH).json()
+    refs = [n for n in notes if n["kind"] == "reference"]
+    assert len(refs) == 1  # app.py; debug.log gitignored, .gitignore hidden
+
+    # Upstream gains a commit; manual sync reconciles it.
+    (seed / "lib.py").write_text("print('two')", encoding="utf-8")
+    _git("add", "-A", cwd=seed)
+    _git("commit", "-m", "more", cwd=seed)
+    _git("push", "origin", "HEAD:main", cwd=seed)
+
+    r = client.post("/api/wikis/repo-src/sync", headers=AUTH)
+    assert r.json()["sync_status"]["state"] == "ok", r.json()["sync_status"]
+    notes = client.get("/api/notes?wiki=repo-src", headers=AUTH).json()
+    assert len([n for n in notes if n["kind"] == "reference"]) == 2
+    assert not (vault / ".git").exists()  # vault still untouched by git
+
+    # push: true is ignored in source mode — the remote got no synapse commit.
+    count = subprocess.run(
+        ["git", "-C", str(remote), "rev-list", "--count", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert count == "2"  # exactly the two seed commits

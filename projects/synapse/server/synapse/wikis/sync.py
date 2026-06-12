@@ -138,7 +138,13 @@ def pull(rec: WikiRecord, vault_root: Path) -> dict:
 
 
 def sync_wiki(registry, ctx) -> dict:
-    """Full sync cycle for one wiki: pull -> rescan -> optional push."""
+    """Full sync cycle for one wiki.
+
+    Vault mode (default): pull -> rescan -> optional push.
+    Source mode (sync_config mode == "source"): pull into the scan dir
+    (staging for git/s3, the configured folder for local) -> reconcile raw
+    files. Source mode is pull-only — push is always skipped.
+    """
     rec = registry.meta.get_wiki(ctx.id) or ctx.record
     if rec.sync_type == "none":
         return rec.sync_status or {"state": "idle"}
@@ -152,33 +158,61 @@ def sync_wiki(registry, ctx) -> dict:
                 ctx.id, "sync_started",
                 f"sync started ({rec.sync_type})", subject=rec.sync_type,
             )
-        status = pull(rec, ctx.vault_root)
-        try:
-            ctx.indexer.scan_vault()
-            invalidate_graph()
-        except Exception as exc:  # noqa: BLE001
-            log.exception("post-sync rescan failed for wiki %r", ctx.id)
-            status = _err(f"rescan failed: {exc}")
-        if status.get("state") == "ok" and rec.sync_config.get("push"):
+        source_mode = (rec.sync_config or {}).get("mode") == "source"
+        stats = None
+        if source_mode:
+            from .sources import reconcile_source, scan_dir_for
+
+            status = pull(rec, scan_dir_for(registry, ctx))
+            if status.get("state") == "ok":
+                try:
+                    stats = reconcile_source(registry, ctx)
+                    # Phase 4 (wikis/indexnotes.py) adds here:
+                    #   regenerate_index(registry, ctx)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("source reconcile failed for wiki %r", ctx.id)
+                    status = _err(f"reconcile failed: {exc}")
+        else:
+            status = pull(rec, ctx.vault_root)
             try:
-                if rec.sync_type == "git":
-                    status = _ok(_git_push(rec, ctx.vault_root))
-                elif rec.sync_type == "s3":
-                    _s3_transfer(str(ctx.vault_root), _s3_uri(rec))
-                    status = _ok("synced both ways")
+                ctx.indexer.scan_vault()
+                invalidate_graph()
             except Exception as exc:  # noqa: BLE001
-                log.exception("sync push failed for wiki %r", ctx.id)
-                status = _err(f"push failed: {exc}")
+                log.exception("post-sync rescan failed for wiki %r", ctx.id)
+                status = _err(f"rescan failed: {exc}")
+            if status.get("state") == "ok" and rec.sync_config.get("push"):
+                try:
+                    if rec.sync_type == "git":
+                        status = _ok(_git_push(rec, ctx.vault_root))
+                    elif rec.sync_type == "s3":
+                        _s3_transfer(str(ctx.vault_root), _s3_uri(rec))
+                        status = _ok("synced both ways")
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("sync push failed for wiki %r", ctx.id)
+                    status = _err(f"push failed: {exc}")
         registry.meta.set_sync_status(ctx.id, status)
         if events is not None:
-            line = (
-                f"sync finished: {status.get('state', 'unknown')} "
-                f"{status.get('detail', '')}"
-            ).strip()
-            events.emit(ctx.id, "sync_finished", line, subject=rec.sync_type, meta=status)
+            meta = {**status, "stats": stats} if stats is not None else dict(status)
+            events.emit(
+                ctx.id, "sync_finished", _finish_line(status, stats),
+                subject=rec.sync_type, meta=meta,
+            )
         return status
     finally:
         ctx.sync_lock.release()
+
+
+def _finish_line(status: dict, stats) -> str:
+    """One-line human summary for the sync_finished event."""
+    if status.get("state") != "ok":
+        return f"sync failed: {status.get('detail', '')}"
+    if stats is None:
+        detail = status.get("detail", "")
+        return f"sync finished: {detail}" if detail else "sync finished"
+    return (
+        f"sync finished: {stats['new']} new, {stats['changed']} changed, "
+        f"{stats['removed']} removed, {stats['skipped']} skipped"
+    )
 
 
 def start_sync_thread(registry, interval_seconds: int) -> dict:
