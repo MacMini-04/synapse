@@ -216,3 +216,111 @@ def test_apply_curate_result(registry):
     assert "## duplicate" in text
     assert "Same note twice." in text
     assert len(registry.events.list(wiki="master", kinds=["curation_written"])) == 1
+
+
+# ===================== Task 22 tests =====================
+
+def test_schedule_master_digest_with_frozen_kv(registry):
+    from synapse.wikis import sync as sync_mod
+    from synapse.wikis.librarian import LibrarianQueue
+
+    registry.meta.set_kv("master:last_digest", "0")               # long overdue
+    registry.meta.set_kv("master:last_curate", str(time.time()))  # curate not due
+    registry.meta.set_kv("master:notes_cursor", str(time.time()))  # no new notes
+    sync_mod.schedule_master_jobs(registry)
+    queue = LibrarianQueue(registry.meta.conn)
+    tasks = queue.list("master")
+    digests = [t for t in tasks if t["task_type"] == "digest"]
+    assert len(digests) == 1
+    payload = digests[0]["payload"]
+    assert payload["date"] == time.strftime("%Y-%m-%d", time.gmtime())
+    assert "events" in payload and "new_notes" in payload
+    assert [t for t in tasks if t["task_type"] in ("bridge", "curate")] == []
+    assert float(registry.meta.get_kv("master:last_digest")) > 0
+    # Second tick: cursor is fresh and the open task dedupes -> still one.
+    sync_mod.schedule_master_jobs(registry)
+    assert len([t for t in queue.list("master") if t["task_type"] == "digest"]) == 1
+
+
+def test_schedule_bridge_and_curate_when_new_notes(registry, cfg):
+    from synapse.wikis import sync as sync_mod
+    from synapse.wikis.librarian import LibrarianQueue
+
+    cfg.librarian.master.bridge_curate_min_new_notes = 1
+    a = registry.default
+    b = registry.create("team", "Team")
+    (a.vault_root / "topic.md").write_text(
+        "# Topic\nspreading activation memory", encoding="utf-8"
+    )
+    (b.vault_root / "topic2.md").write_text(
+        "# Topic Two\nspreading activation memory", encoding="utf-8"
+    )
+    a.indexer.index_file(a.vault_root / "topic.md")
+    b.indexer.index_file(b.vault_root / "topic2.md")
+
+    registry.meta.set_kv("master:last_digest", str(time.time()))  # digest not due
+    registry.meta.set_kv("master:last_curate", str(time.time()))  # interval not due
+    registry.meta.set_kv("master:notes_cursor", "0")              # everything new
+    sync_mod.schedule_master_jobs(registry)
+
+    queue = LibrarianQueue(registry.meta.conn)
+    tasks = {t["task_type"]: t for t in queue.list("master")}
+    assert "bridge" in tasks and "curate" in tasks
+    bp = tasks["bridge"]["payload"]
+    assert bp["date"] == time.strftime("%Y-%m-%d", time.gmtime())
+    assert any(n["path"] == "topic.md" for n in bp["new_notes"])
+    # The shared-token notes form a cross-wiki embedding candidate pair.
+    assert any(
+        {c["from_wiki"], c["to_wiki"]} == {"default", "team"}
+        for c in bp["candidates"]
+    )
+    assert "candidates" in tasks["curate"]["payload"]
+    # Cursors advanced.
+    assert float(registry.meta.get_kv("master:notes_cursor")) > 0
+    assert float(registry.meta.get_kv("master:last_curate")) > 0
+
+
+def test_schedule_noop_when_nothing_due(registry):
+    from synapse.wikis import sync as sync_mod
+    from synapse.wikis.librarian import LibrarianQueue
+
+    now = str(time.time())
+    registry.meta.set_kv("master:last_digest", now)
+    registry.meta.set_kv("master:last_curate", now)
+    registry.meta.set_kv("master:notes_cursor", now)
+    sync_mod.schedule_master_jobs(registry)
+    assert LibrarianQueue(registry.meta.conn).list("master") == []
+
+
+def test_sync_thread_first_tick_respects_interval(registry):
+    """The loop body must not fire at startup — only after a full interval.
+
+    The test config relies on a huge interval meaning "no background churn":
+    if the first tick ran immediately, master scheduling would enqueue tasks
+    and write kv on the shared meta connection mid-test.
+    """
+    from synapse.wikis import sync as sync_mod
+    from synapse.wikis.librarian import LibrarianQueue
+
+    state = sync_mod.start_sync_thread(registry, 999999)
+    try:
+        deadline = time.time() + 0.5
+        while time.time() < deadline:
+            assert LibrarianQueue(registry.meta.conn).list("master") == []
+            time.sleep(0.05)
+    finally:
+        state["running"] = False
+
+
+def test_sync_tick_prunes_events_to_max_rows(registry, cfg):
+    from synapse.wikis import sync as sync_mod
+
+    cfg.events.max_rows = 5
+    for i in range(12):
+        registry.events.emit("default", "note_updated", f"event {i}", subject=f"n{i}")
+    sync_mod.prune_events(registry)
+    remaining = registry.events.list(limit=100)
+    assert len(remaining) == 5            # trimmed to cfg.events.max_rows
+    lines = [e["line"] for e in remaining]
+    assert "event 11" in lines            # newest rows kept
+    assert "event 0" not in lines         # oldest rows pruned first

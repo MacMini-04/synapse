@@ -220,7 +220,9 @@ def start_sync_thread(registry, interval_seconds: int) -> dict:
     state = {"running": True}
 
     def _loop() -> None:
-        last = 0.0
+        # First run a full interval after startup: wiki creation already syncs
+        # synchronously, and tests rely on a huge interval meaning "inert".
+        last = time.time()
         while state["running"]:
             if time.time() - last >= interval_seconds:
                 last = time.time()
@@ -236,8 +238,205 @@ def start_sync_thread(registry, interval_seconds: int) -> dict:
 
                 if indexnotes.master_regen_due():
                     indexnotes.regenerate_master_index(registry)
+                schedule_master_jobs(registry)
+                prune_events(registry)
             time.sleep(1.0)
 
     t = threading.Thread(target=_loop, daemon=True, name="wiki-sync")
     t.start()
     return state
+
+
+# ------------------------------------------ sync-loop tick: master jobs + prune
+BRIDGE_CANDIDATE_THRESHOLD = 0.72
+CURATE_CANDIDATE_THRESHOLD = 0.90
+_CANDIDATE_TOP_K = 20
+
+
+def prune_events(registry) -> None:
+    """Trim the event feed to ``cfg.events.max_rows``, oldest first (spec §5.5).
+
+    Called once per sync-loop tick. Never raises.
+    """
+    try:
+        registry.events.prune(registry.cfg.events.max_rows)
+    except Exception:  # noqa: BLE001
+        log.exception("events prune failed")
+
+
+def _iter_cluster_contexts(registry):
+    for wid, ctx in list(registry.contexts.items()):
+        if wid != "master":
+            yield wid, ctx
+
+
+def _count_new_notes(registry, cursor: float) -> int:
+    total = 0
+    for _wid, ctx in _iter_cluster_contexts(registry):
+        row = ctx.conn.execute(
+            "SELECT COUNT(*) AS c FROM notes WHERE indexed_at > ?", (cursor,)
+        ).fetchone()
+        total += int(row["c"] or 0)
+    return total
+
+
+def _new_note_titles(registry, cursor: float, limit: int = 50) -> list[str]:
+    titles: list[str] = []
+    for _wid, ctx in _iter_cluster_contexts(registry):
+        rows = ctx.conn.execute(
+            "SELECT title, rel_path FROM notes WHERE indexed_at > ? "
+            "ORDER BY indexed_at LIMIT ?",
+            (cursor, limit),
+        ).fetchall()
+        titles += [r["title"] or r["rel_path"] for r in rows]
+    return titles[:limit]
+
+
+def _new_note_summaries(registry, cursor: float, limit: int = 100) -> list[dict]:
+    out: list[dict] = []
+    for wid, ctx in _iter_cluster_contexts(registry):
+        rows = ctx.conn.execute(
+            "SELECT id, rel_path, title FROM notes WHERE indexed_at > ? "
+            "ORDER BY indexed_at LIMIT ?",
+            (cursor, limit),
+        ).fetchall()
+        out += [
+            {
+                "wiki_id": wid,
+                "note_id": r["id"],
+                "path": r["rel_path"],
+                "title": r["title"] or r["rel_path"],
+            }
+            for r in rows
+        ]
+    return out[:limit]
+
+
+def _cross_wiki_candidates(
+    registry, *, threshold: float, top_k: int = _CANDIDATE_TOP_K
+) -> list[dict]:
+    """Top cosine note pairs between different wikis (stored embeddings)."""
+    import numpy as np
+
+    per_wiki = []
+    for wid, ctx in _iter_cluster_contexts(registry):
+        notes = [n for n in ctx.repos.notes.list() if n.kind == "note"]
+        if not notes:
+            continue
+        vecs = ctx.indexer._load_embeddings([n.id for n in notes])
+        kept = [n for n in notes if n.id in vecs]
+        if not kept:
+            continue
+        mat = np.stack([vecs[n.id] for n in kept]).astype(np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        per_wiki.append((wid, kept, mat / norms))
+    pairs: list[dict] = []
+    for i in range(len(per_wiki)):
+        for j in range(i + 1, len(per_wiki)):
+            wa, notes_a, mat_a = per_wiki[i]
+            wb, notes_b, mat_b = per_wiki[j]
+            sims = mat_a @ mat_b.T
+            for ai, bi in zip(*np.nonzero(sims >= threshold)):
+                pairs.append(
+                    {
+                        "from_wiki": wa,
+                        "from_note": notes_a[ai].id,
+                        "from_path": notes_a[ai].rel_path,
+                        "from_title": notes_a[ai].title,
+                        "to_wiki": wb,
+                        "to_note": notes_b[bi].id,
+                        "to_path": notes_b[bi].rel_path,
+                        "to_title": notes_b[bi].title,
+                        "similarity": round(float(sims[ai, bi]), 4),
+                    }
+                )
+    pairs.sort(key=lambda p: p["similarity"], reverse=True)
+    return pairs[:top_k]
+
+
+def schedule_master_jobs(registry) -> None:
+    """Enqueue master-librarian work (digest / bridge / curate) when due.
+
+    Cadence state lives in meta-db kv cursors: ``master:last_digest``,
+    ``master:last_curate`` (unix timestamps) and ``master:notes_cursor``
+    (indexed_at watermark). Called on every sync-loop tick. Never raises.
+    """
+    try:
+        from .librarian import LibrarianQueue
+
+        if registry.contexts.get("master") is None:
+            return
+        cfg_m = registry.cfg.librarian.master
+        queue = LibrarianQueue(
+            registry.meta.conn, registry.cfg.librarian.claim_timeout_seconds
+        )
+        now = time.time()
+        date = time.strftime("%Y-%m-%d", time.gmtime(now))
+
+        # ---- digest: weekly (spec §5.2) -------------------------------
+        last_digest = float(registry.meta.get_kv("master:last_digest") or 0.0)
+        if now - last_digest > cfg_m.digest_interval_days * 86400:
+            from ..storage.repos import note_id_for
+
+            cursor = float(registry.meta.get_kv("master:notes_cursor") or 0.0)
+            event_lines = [
+                e["line"]
+                for e in registry.events.list(limit=200)
+                if float(e.get("ts") or 0.0) >= last_digest
+            ][:100]
+            key = note_id_for(f"digests/{date}.md")
+            task = queue.enqueue_if_absent(
+                "master",
+                "digest",
+                key,
+                {
+                    "note_id": key,
+                    "date": date,
+                    "events": event_lines,
+                    "new_notes": _new_note_titles(registry, cursor),
+                },
+            )
+            if task is not None:
+                registry.meta.set_kv("master:last_digest", str(now))
+
+        # ---- bridge + curate: >= N new notes OR daily (spec §5.2) -----
+        cursor = float(registry.meta.get_kv("master:notes_cursor") or 0.0)
+        new_count = _count_new_notes(registry, cursor)
+        last_curate = float(registry.meta.get_kv("master:last_curate") or 0.0)
+        due = (
+            new_count >= cfg_m.bridge_curate_min_new_notes
+            or now - last_curate > cfg_m.bridge_curate_max_interval_hours * 3600
+        )
+        if due:
+            new_notes = _new_note_summaries(registry, cursor)
+            bridge_task = queue.enqueue_if_absent(
+                "master",
+                "bridge",
+                "master:bridge",
+                {
+                    "note_id": "master:bridge",
+                    "date": date,
+                    "new_notes": new_notes,
+                    "candidates": _cross_wiki_candidates(
+                        registry, threshold=BRIDGE_CANDIDATE_THRESHOLD
+                    ),
+                },
+            )
+            curate_task = queue.enqueue_if_absent(
+                "master",
+                "curate",
+                "master:curate",
+                {
+                    "note_id": "master:curate",
+                    "date": date,
+                    "candidates": _cross_wiki_candidates(
+                        registry, threshold=CURATE_CANDIDATE_THRESHOLD
+                    ),
+                },
+            )
+            if bridge_task is not None or curate_task is not None:
+                registry.meta.set_kv("master:last_curate", str(now))
+                registry.meta.set_kv("master:notes_cursor", str(now))
+    except Exception:  # noqa: BLE001
+        log.exception("master job scheduling failed")
