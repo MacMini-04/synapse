@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ..wikis.librarian import requeue_extract
-from ..wikis.results import ResultError, apply_result
+from ..wikis.results import RESULT_CONTRACTS, ResultError, apply_result
 from .auth import require_token
 
 log = logging.getLogger(__name__)
@@ -200,3 +200,31 @@ def view_queue(
 ) -> dict:
     q = _queue(request)
     return {"tasks": q.list(wiki_id=wiki, limit=limit), "counts": q.counts(wiki_id=wiki)}
+
+
+@router.get("/help")
+def agent_help(request: Request) -> dict:
+    """Machine-readable agent contract: a cold agent needs nothing out-of-band.
+
+    Poll, read, work: every task type's payload shape, result schema, and a
+    worked example, plus auth and endpoint notes (spec §5.2).
+    """
+    return {
+        "task_types": RESULT_CONTRACTS,
+        "auth": {
+            "header": "Authorization: Bearer <token>",
+            "alternatives": ["X-Synapse-Token: <token>", "?token=<token>"],
+            "note": "Use the server's configured auth token; auth is disabled "
+                    "when the configured token is empty.",
+        },
+        "endpoints": {
+            "claim": "GET /api/librarian/tasks?wiki=&agent=<name>&types=<csv>&wait=<seconds, max 60>",
+            "complete": 'POST /api/librarian/complete/{task_id} with JSON '
+                        '{"result": {...}} or {"error": "..."} — 422 means fix '
+                        "the result and re-post (the task stays claimed)",
+            "enqueue": 'POST /api/librarian/tasks with JSON {"wiki_id", "task_type", "payload"}',
+            "queue": "GET /api/librarian/queue?wiki=&limit=",
+            "activity": "GET /api/librarian/activity",
+            "help": "GET /api/librarian/help",
+        },
+    }

@@ -500,3 +500,17 @@ def test_claim_emits_task_claimed_event(client):
     t = client.get("/api/librarian/tasks?agent=evt2", headers=AUTH).json()["task"]
     events = client.app.state.registry.events.list(wiki="default", kinds=["task_claimed"])
     assert any(e["subject"] == t["id"] for e in events)
+
+
+def test_help_documents_every_task_type(client):
+    from synapse.wikis.librarian import TASK_TYPES
+
+    r = client.get("/api/librarian/help", headers=AUTH)
+    assert r.status_code == 200
+    data = r.json()
+    # Every claimable type except the legacy "ingest" is documented.
+    assert set(data["task_types"]) == set(TASK_TYPES) - {"ingest"}
+    for name, contract in data["task_types"].items():
+        assert {"payload", "result", "example"} <= set(contract), name
+    assert data["auth"]["header"].startswith("Authorization")
+    assert "claim" in data["endpoints"] and "complete" in data["endpoints"]
