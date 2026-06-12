@@ -15,10 +15,16 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
+from pathlib import Path
 
 import frontmatter
+import yaml
 
 from ..graph.graph import invalidate as invalidate_graph
+from ..ingest.apply import _ensure_backlink, _safe_abs, apply_plan
+from ..ingest.ingestor import IngestPlan
+from ..storage.repos import note_id_for
 
 log = logging.getLogger(__name__)
 
@@ -278,6 +284,95 @@ def _apply_link(registry, ctx, task: dict, result: dict) -> dict:
     return {"note_id": note.id, "links": links}
 
 
+def _apply_extract(registry, ctx, task: dict, result: dict) -> dict:
+    """Write/replace the file note at the task's server-owned note_path.
+
+    Frontmatter is server-owned: ``kind: note`` and ``source: refs/{ref_id}``
+    (the indexer maps the ``source`` key to Note.source_ref) are fixed;
+    title/tags come from the agent result. The body is replaced wholesale.
+    Optional concept ops reuse the ingest apply_plan machinery (backlinks
+    enforced, paths guarded). ``source_files.extracted_hash`` is set when the
+    table exists — it arrives with source-mode sync (Phase 3), so the update
+    is guarded to keep vault-mode wikis green.
+    """
+    payload = task.get("payload") or {}
+    note_path = payload.get("note_path")
+    if not isinstance(note_path, str) or not note_path.strip():
+        raise ResultError("task payload has no note_path")
+    ref_id = payload.get("ref_id")
+    if not isinstance(ref_id, str) or not ref_id.strip():
+        raise ResultError("task payload has no ref_id")
+    title = _require_str(result, "title")
+    body = _require_str(result, "body")
+    tags = _require_str_list(result, "tags") if "tags" in result else []
+    concepts = result.get("concepts") or []
+    if not isinstance(concepts, list):
+        raise ResultError("result.concepts must be an array")
+
+    root = Path(ctx.vault_root).expanduser().resolve()
+    try:
+        abs_path = _safe_abs(note_path, root)
+    except ValueError:
+        raise ResultError(f"note_path escapes vault: {note_path!r}")
+
+    reference_wikilink = f"refs/{ref_id.strip()}"
+    existed = abs_path.exists()
+    meta = {"title": title, "tags": tags, "kind": "note", "source": reference_wikilink}
+    file_body = _ensure_backlink(body, reference_wikilink)
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(
+        "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+        + "---\n\n" + file_body.rstrip() + "\n",
+        encoding="utf-8",
+    )
+    ctx.indexer.index_file(abs_path)
+
+    created, appended, errors = [], [], []
+    if concepts:
+        ops = []
+        for c in concepts:
+            if not isinstance(c, dict) or not isinstance(c.get("path"), str):
+                raise ResultError("each concept needs a string 'path'")
+            if c.get("action") not in (None, "create", "append"):
+                raise ResultError("concept action must be 'create' or 'append'")
+            if not isinstance(c.get("body"), str) or not c["body"].strip():
+                raise ResultError("each concept needs a non-empty string 'body'")
+            ops.append({
+                "action": c.get("action") or "create",
+                "path": c["path"],
+                "title": c.get("title"),
+                "tags": [str(t) for t in (c.get("tags") or [])],
+                "markdown": c["body"],  # apply_plan's op key is 'markdown'
+            })
+        applied = apply_plan(IngestPlan(operations=ops, summary=""), ctx.indexer,
+                             root, reference_wikilink)
+        created, appended, errors = applied.created, applied.appended, applied.errors
+    else:
+        ctx.indexer.rebuild_edges()
+    invalidate_graph()
+
+    # Mark the source row as extracted (table arrives with source-mode sync).
+    try:
+        ctx.conn.execute(
+            "UPDATE source_files SET extracted_hash = content_hash WHERE ref_id = ?",
+            (ref_id.strip(),),
+        )
+        ctx.conn.commit()
+    except sqlite3.OperationalError:
+        pass  # no source_files table yet (vault-mode wiki / pre-Phase-3)
+
+    rel = str(abs_path.relative_to(root))
+    kind_event = "note_updated" if existed else "note_created"
+    _emit(registry, ctx.id, kind_event,
+          f"file note {'updated' if existed else 'created'}: {rel}",
+          actor=_actor(task), subject=rel,
+          meta={"ref_id": ref_id.strip(), "concepts": len(created) + len(appended)})
+    return {
+        "note_id": note_id_for(rel), "note_path": rel,
+        "created": created, "appended": appended, "errors": errors,
+    }
+
+
 def _not_yet_available(task_type: str):
     """Placeholder until the master-librarian phase lands these handlers."""
 
@@ -291,6 +386,7 @@ _HANDLERS = {
     "summarize": _apply_summarize,
     "tag": _apply_tag,
     "link": _apply_link,
+    "extract": _apply_extract,
     # Master-librarian handlers arrive in a later phase (Phase 4):
     "enrich_index": _not_yet_available("enrich_index"),
     "bridge": _not_yet_available("bridge"),
