@@ -186,6 +186,25 @@ def get_stats(request: Request, wiki: str = WIKI_PARAM) -> StatsResponse:
     return StatsResponse(notes=notes, references=refs, synapses=edges, recalls=queries)
 
 
+# ---------------------------------------------------------------- events
+@router.get("/events")
+def list_events(
+    request: Request,
+    wiki: Optional[str] = Query(default=None, description="filter to one wiki (cluster)"),
+    kinds: Optional[str] = Query(default=None, description="comma-separated event kinds"),
+    since_id: int = Query(default=0, ge=0, description="cursor: only events with id > since_id"),
+    limit: int = Query(default=100, ge=1, description="max events returned (clamped to 500)"),
+) -> dict:
+    """Cursor-paginated live event feed from the shared meta DB."""
+    reg = getattr(request.app.state, "registry", None)
+    events = getattr(reg, "events", None) if reg is not None else None
+    if events is None:  # legacy single-wiki boots
+        return {"events": [], "last_id": since_id}
+    kind_list = [k.strip() for k in kinds.split(",") if k.strip()] if kinds else None
+    rows = events.list(wiki=wiki, kinds=kind_list, since_id=since_id, limit=min(limit, 500))
+    return {"events": rows, "last_id": rows[-1]["id"] if rows else since_id}
+
+
 # ----------------------------------------------------------------- notes
 def _neighbors(repos, note_id: str):
     out = []

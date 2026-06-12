@@ -80,3 +80,43 @@ def test_agent_ingest_http(client):
     r = client.post("/api/ingest", headers=AUTH, json={"filename": "thoughts.txt", "text": "an idea to remember"})
     assert r.status_code == 200, r.text
     assert len(r.json()["created"]) == 2
+
+
+# ------------------------------------------------------------------ events
+def test_events_empty_feed(client):
+    r = client.get("/api/events", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json() == {"events": [], "last_id": 0}
+
+
+def test_events_feed_cursor_and_filters(client):
+    assert client.post("/api/wikis", headers=AUTH, json={"name": "Feed One"}).status_code == 201
+    assert client.post("/api/wikis", headers=AUTH, json={"name": "Feed Two"}).status_code == 201
+
+    body = client.get("/api/events", headers=AUTH).json()
+    assert [e["kind"] for e in body["events"]] == ["wiki_created", "wiki_created"]
+    assert body["last_id"] == body["events"][-1]["id"]
+
+    # cursor: nothing newer than last_id yet
+    again = client.get(f"/api/events?since_id={body['last_id']}", headers=AUTH).json()
+    assert again == {"events": [], "last_id": body["last_id"]}
+
+    # a new event lands after the cursor
+    assert client.delete("/api/wikis/feed-two", headers=AUTH).status_code == 204
+    after = client.get(f"/api/events?since_id={body['last_id']}", headers=AUTH).json()
+    assert [e["kind"] for e in after["events"]] == ["wiki_deleted"]
+    assert after["last_id"] == after["events"][-1]["id"]
+
+    # kinds filter (comma-separated) and wiki filter
+    only_created = client.get("/api/events?kinds=wiki_created", headers=AUTH).json()
+    assert {e["kind"] for e in only_created["events"]} == {"wiki_created"}
+    one_wiki = client.get("/api/events?wiki=feed-one", headers=AUTH).json()
+    assert len(one_wiki["events"]) == 1
+    assert one_wiki["events"][0]["wiki_id"] == "feed-one"
+
+
+def test_events_limit_clamped_and_auth_required(client):
+    assert client.get("/api/events").status_code == 401
+    r = client.get("/api/events?limit=99999", headers=AUTH)
+    assert r.status_code == 200  # clamped to 500 server-side, not a 422
+    assert len(r.json()["events"]) <= 500
