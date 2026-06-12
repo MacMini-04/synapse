@@ -81,6 +81,50 @@ def _write_reference_node(vault_root: Path, ref_id: str, filename: str, stored_n
     return rel
 
 
+@dataclass
+class StoredReference:
+    """The non-LLM half of an ingest: original persisted + reference node indexed."""
+
+    ref_id: str
+    stored_name: str
+    stored_path: Path
+    reference_path: str       # vault rel path of refs/{ref_id}.md
+    reference_wikilink: str   # "refs/{ref_id}"
+
+
+def store_reference(
+    *,
+    data: bytes,
+    filename: str,
+    indexer,
+    vault_root: str | Path,
+    refs_dir: str | Path,
+) -> StoredReference:
+    """Persist the original upload + write/index the reference node.
+
+    Shared by the synchronous LLM pipeline (ingest_upload) and the no-LLM
+    upload fallback, which enqueues an ``extract`` task instead of planning."""
+    vault_root = Path(vault_root).expanduser().resolve()
+    refs_dir = Path(refs_dir).expanduser().resolve()
+    refs_dir.mkdir(parents=True, exist_ok=True)
+
+    ref_id = uuid.uuid4().hex[:12]
+    stored_name = f"{ref_id}__{_safe_name(filename)}"
+    stored_path = refs_dir / stored_name
+    stored_path.write_bytes(data)
+
+    # reference node (a neuron standing in for the source file)
+    ref_rel = _write_reference_node(vault_root, ref_id, filename, stored_name)
+    indexer.index_file(vault_root / ref_rel)
+    return StoredReference(
+        ref_id=ref_id,
+        stored_name=stored_name,
+        stored_path=stored_path,
+        reference_path=ref_rel,
+        reference_wikilink=ref_rel[:-3],  # drop .md -> "refs/<id>"
+    )
+
+
 def ingest_upload(
     *,
     data: bytes,
@@ -92,32 +136,24 @@ def ingest_upload(
     refs_dir: str | Path,
 ) -> IngestSummary:
     vault_root = Path(vault_root).expanduser().resolve()
-    refs_dir = Path(refs_dir).expanduser().resolve()
-    refs_dir.mkdir(parents=True, exist_ok=True)
-
-    ref_id = uuid.uuid4().hex[:12]
-    stored_name = f"{ref_id}__{_safe_name(filename)}"
-    stored_path = refs_dir / stored_name
-    stored_path.write_bytes(data)
-
-    # 2. reference node (a neuron standing in for the source file)
-    ref_rel = _write_reference_node(vault_root, ref_id, filename, stored_name)
-    indexer.index_file(vault_root / ref_rel)
-    reference_wikilink = ref_rel[:-3]  # drop .md -> "refs/<id>"
+    stored = store_reference(
+        data=data, filename=filename, indexer=indexer,
+        vault_root=vault_root, refs_dir=refs_dir,
+    )
 
     # 3. extract content for the LLM
-    extracted = extract(stored_path, filename=filename)
+    extracted = extract(stored.stored_path, filename=filename)
 
     # 4. plan via Claude
-    plan = ingestor.plan(extracted, repos.notes.list(), reference_wikilink)
+    plan = ingestor.plan(extracted, repos.notes.list(), stored.reference_wikilink)
 
     # 5. apply + rebuild graph
-    applied = apply_plan(plan, indexer, vault_root, reference_wikilink)
+    applied = apply_plan(plan, indexer, vault_root, stored.reference_wikilink)
     invalidate_graph()
 
     return IngestSummary(
-        reference_id=ref_id,
-        reference_path=ref_rel,
+        reference_id=stored.ref_id,
+        reference_path=stored.reference_path,
         original_filename=filename,
         created=applied.created,
         appended=applied.appended,

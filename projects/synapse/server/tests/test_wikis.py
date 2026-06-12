@@ -514,3 +514,66 @@ def test_help_documents_every_task_type(client):
         assert {"payload", "result", "example"} <= set(contract), name
     assert data["auth"]["header"].startswith("Authorization")
     assert "claim" in data["endpoints"] and "complete" in data["endpoints"]
+
+
+# ------------------------------------------------- upload: no-LLM fallback
+@pytest.fixture
+def no_llm_client(cfg, monkeypatch):
+    monkeypatch.setattr(main, "get_provider", lambda _c: FakeEmbeddings())
+    monkeypatch.setattr(main, "_build_ingestor", lambda _c: None)
+    app = main.create_app(cfg)
+    with TestClient(app) as c:
+        yield c
+
+
+def test_upload_without_llm_queues_extract(no_llm_client):
+    files = {"file": ("My Report.txt", b"plain text about gears", "text/plain")}
+    r = no_llm_client.post("/api/upload", headers=AUTH, files=files)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["summary"] == "queued for agent extraction"
+    assert body["reference_id"]
+    assert body["created"] == [] and body["errors"] == []
+    # The reference note exists in the vault.
+    notes = no_llm_client.get("/api/notes", headers=AUTH).json()
+    assert any(n["path"] == body["reference_path"] for n in notes)
+    # An extract task is pending, carrying the agent-contract payload.
+    q = no_llm_client.get("/api/librarian/queue", headers=AUTH).json()
+    extract_tasks = [t for t in q["tasks"] if t["task_type"] == "extract"]
+    assert len(extract_tasks) == 1
+    p = extract_tasks[0]["payload"]
+    assert p["ref_id"] == body["reference_id"]
+    assert p["note_path"] == "files/my-report-txt.md"
+    assert p["media_hint"] == "text"
+    assert "gears" in p["text_excerpt"]
+    assert p["download_url"].startswith("/files/")
+    assert p["source_path"] == "My Report.txt"
+    assert p["attempts"] == 0
+
+
+def test_ingest_text_without_llm_queues_extract(no_llm_client):
+    r = no_llm_client.post(
+        "/api/ingest", headers=AUTH, json={"filename": "memo.txt", "text": "memo body"}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["summary"] == "queued for agent extraction"
+    q = no_llm_client.get("/api/librarian/queue", headers=AUTH).json()
+    assert any(t["task_type"] == "extract" for t in q["tasks"])
+
+
+def test_upload_extract_e2e_with_fake_agent(no_llm_client):
+    """Full loop: upload (no LLM) -> extract queued -> fake agent claims and
+    completes over real HTTP -> server applies the file note."""
+    from .helpers import fake_agent
+
+    files = {"file": ("notes.txt", b"text content", "text/plain")}
+    r = no_llm_client.post("/api/upload", headers=AUTH, files=files)
+    assert r.status_code == 200, r.text
+    completed = fake_agent(no_llm_client, types=["extract"])
+    assert len(completed) == 1
+    assert completed[0]["task"]["status"] == "done"
+    note_path = completed[0]["applied"]["note_path"]
+    assert note_path == "files/notes-txt.md"
+    notes = no_llm_client.get("/api/notes", headers=AUTH).json()
+    hit = next(n for n in notes if n["path"] == note_path)
+    assert hit["kind"] == "note"

@@ -61,3 +61,20 @@ def test_pipeline_backlink_present(vault, indexer, repos, tmp_path):
     ref_wikilink = summary.reference_path[:-3]
     note = repos.notes.get_by_path("concepts/imported-idea.md")
     assert f"[[{ref_wikilink}]]" in note.content
+
+
+def test_store_reference_writes_original_and_reference_note(indexer, vault, tmp_path):
+    from synapse.ingest.pipeline import store_reference
+
+    refs_dir = tmp_path / "refs-unit"
+    stored = store_reference(
+        data=b"hello bytes", filename="My Doc.txt",
+        indexer=indexer, vault_root=vault, refs_dir=refs_dir,
+    )
+    assert stored.stored_path.read_bytes() == b"hello bytes"
+    assert stored.stored_name == f"{stored.ref_id}__My-Doc.txt"
+    assert stored.reference_path == f"refs/{stored.ref_id}.md"
+    assert stored.reference_wikilink == f"refs/{stored.ref_id}"
+    text = (vault / stored.reference_path).read_text(encoding="utf-8")
+    assert "kind: reference" in text
+    assert f"/files/{stored.stored_name}" in text

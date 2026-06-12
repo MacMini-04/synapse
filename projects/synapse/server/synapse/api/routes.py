@@ -311,12 +311,9 @@ def delete_note(request: Request, note_id: str, wiki: str = WIKI_PARAM) -> None:
 @router.post("/upload", response_model=UploadResponse)
 async def upload(request: Request, file: UploadFile = File(...), wiki: str = WIKI_PARAM) -> UploadResponse:
     st = _ctx(request, wiki)
-    if getattr(st, "ingestor", None) is None:
-        raise HTTPException(
-            status_code=503,
-            detail="ingestion unavailable: no LLM API key configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)",
-        )
     data = await file.read()
+    if getattr(st, "ingestor", None) is None:
+        return _fallback_extract_upload(request, wiki, st, data, file.filename or "upload")
     summary = ingest_upload(
         data=data,
         filename=file.filename or "upload",
@@ -338,6 +335,70 @@ def _enqueue_librarian_followups(request: Request, wiki: str, summary, repos) ->
     from ..wikis.librarian import enqueue_after_ingest
 
     enqueue_after_ingest(queue, wiki, summary, repos)
+
+
+_NOTE_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _upload_note_path(filename: str) -> str:
+    """files/<slugified filename>.md — mirrors the source-mode file-note layout."""
+    slug = _NOTE_SLUG_RE.sub("-", filename.lower()).strip("-") or "file"
+    return f"files/{slug}.md"
+
+
+def _media_hint(filename: str) -> str:
+    from ..ingest.extract import IMAGE_EXTS, TEXT_EXTS
+
+    ext = Path(filename).suffix.lower()
+    if ext in TEXT_EXTS:
+        return "text"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in (".docx", ".pptx", ".xlsx"):
+        return "office"
+    return "unknown"
+
+
+def _fallback_extract_upload(request: Request, wiki: str, st, data: bytes, filename: str) -> UploadResponse:
+    """No LLM key: store the reference and queue an ``extract`` task for an
+    HTTP librarian agent instead of failing with 503 (spec §5.2)."""
+    queue = _librarian(request)
+    if queue is None:
+        raise HTTPException(
+            status_code=503,
+            detail="ingestion unavailable: no LLM key and the librarian queue is disabled",
+        )
+    from ..ingest.pipeline import store_reference
+
+    stored = store_reference(
+        data=data, filename=filename, indexer=st.indexer,
+        vault_root=st.vault_root, refs_dir=st.refs_dir,
+    )
+    invalidate_graph()
+    hint = _media_hint(filename)
+    excerpt = data.decode("utf-8", errors="replace")[:2000] if hint == "text" else ""
+    queue.enqueue(
+        wiki,
+        "extract",
+        {
+            "ref_id": stored.ref_id,
+            "source_path": filename,
+            "download_url": f"/files/{stored.stored_name}",
+            "media_hint": hint,
+            "text_excerpt": excerpt,
+            "note_path": _upload_note_path(filename),
+            "attempts": 0,
+        },
+    )
+    return UploadResponse(
+        reference_id=stored.ref_id,
+        reference_path=stored.reference_path,
+        original_filename=filename,
+        created=[], appended=[], errors=[],
+        summary="queued for agent extraction",
+    )
 
 
 # ----------------------------------------------------------------- recall
@@ -401,9 +462,8 @@ def ingest_text(request: Request, body: IngestTextRequest, wiki: str = WIKI_PARA
     """Agent-friendly text ingestion over plain HTTP (mirrors the MCP `ingest_text`)."""
     st = _ctx(request, wiki)
     if getattr(st, "ingestor", None) is None:
-        raise HTTPException(
-            status_code=503,
-            detail="ingestion unavailable: no LLM API key configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)",
+        return _fallback_extract_upload(
+            request, wiki, st, body.text.encode("utf-8"), body.filename
         )
     summary = ingest_upload(
         data=body.text.encode("utf-8"),
