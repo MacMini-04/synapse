@@ -156,3 +156,26 @@ def test_note_crud_emits_events_and_refreshes_index(client):
     assert any(e["subject"] == "alpha.md" for e in feed)
     content = client.get(f"/api/notes/{idx['id']}", headers=AUTH).json()["content"]
     assert "[[alpha|" not in content
+
+
+# --------------------------------------------------------- recall provenance
+def test_recall_response_carries_sources_and_scope(client):
+    files = {"file": ("ideas.txt", b"some source text about ideas", "text/plain")}
+    r = client.post("/api/upload", headers=AUTH, files=files)
+    assert r.status_code == 200, r.text
+    ref_id = r.json()["reference_id"]
+
+    body = client.post("/api/recall", headers=AUTH, json={"query": "imported idea"}).json()
+    assert body["scope"] == "local"
+    by_path = {n["path"]: n for n in body["nodes"]}
+    assert "concepts/imported-idea.md" in by_path
+    sources = by_path["concepts/imported-idea.md"]["sources"]
+    assert sources, "an ingested note must be attributed to its reference"
+    s = sources[0]
+    assert set(s) == {
+        "ref_id", "original_name", "source_path", "download_url", "reference_note",
+    }
+    assert s["ref_id"] == ref_id
+    assert s["original_name"] == "ideas.txt"
+    assert s["download_url"].startswith("/files/")
+    assert s["source_path"] is None

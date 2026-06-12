@@ -92,6 +92,8 @@ class RecallNodeModel(BaseModel):
     activation: float
     step: int
     snippet: str
+    # [{ref_id, original_name, source_path, download_url, reference_note}]
+    sources: List[dict] = Field(default_factory=list)
 
 
 class RecallResponse(BaseModel):
@@ -102,6 +104,7 @@ class RecallResponse(BaseModel):
     seeds: Dict[str, float] = Field(default_factory=dict)
     steps_used: int = 0
     hebbian_updates: int = 0
+    scope: str = "local"  # "local" | "constellation"
 
 
 class FiringRow(BaseModel):

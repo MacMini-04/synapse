@@ -42,3 +42,18 @@ def test_ingest_text_and_reinforce(repos, indexer, embeddings, cfg, vault, tmp_p
     res = get_tool_fn(mcp, "recall")(query="idea", max_nodes=5)
     out = get_tool_fn(mcp, "reinforce")(query_id=res.query_id, outcome="success")
     assert out["outcome"] == "success"
+
+
+def test_recall_returns_sources_and_scope(repos, indexer, embeddings, cfg, vault, tmp_path):
+    mcp = build_mcp_server(_deps(repos, indexer, embeddings, cfg, vault, tmp_path))
+    ingest = get_tool_fn(mcp, "ingest_text")
+    ingest(filename="thoughts.txt", text="some thoughts to remember")
+
+    res = get_tool_fn(mcp, "recall")(query="imported idea", max_nodes=10)
+    assert res.scope == "local"
+    hit = next(n for n in res.nodes if n.path == "concepts/imported-idea.md")
+    assert hit.sources
+    assert set(hit.sources[0]) == {
+        "ref_id", "original_name", "source_path", "download_url", "reference_note",
+    }
+    assert hit.sources[0]["download_url"].startswith("/files/")

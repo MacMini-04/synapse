@@ -432,6 +432,7 @@ def _recall_response(res) -> RecallResponse:
             RecallNodeModel(
                 id=h.id, title=h.title, path=h.path, kind=h.kind,
                 activation=h.activation, step=h.step, snippet=h.snippet,
+                sources=list(getattr(h, "sources", []) or []),
             )
             for h in res.nodes
         ],
@@ -440,12 +441,14 @@ def _recall_response(res) -> RecallResponse:
         seeds=res.seeds,
         steps_used=getattr(res, "steps_used", 0),
         hebbian_updates=getattr(res, "hebbian_updates", 0),
+        scope=getattr(res, "scope", "local"),
     )
 
 
 def _run_recall_or_500(request: Request, wiki: str, query: str, **kwargs):
     try:
-        return _ctx(request, wiki).recall_engine.run(query, **kwargs)
+        st = _ctx(request, wiki)
+        return st.recall_engine.run(query, vault_root=st.vault_root, **kwargs)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

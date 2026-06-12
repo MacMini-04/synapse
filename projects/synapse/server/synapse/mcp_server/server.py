@@ -52,12 +52,15 @@ class RecallNode(BaseModel):
     activation: float
     step: int
     snippet: str
+    # [{ref_id, original_name, source_path, download_url, reference_note}]
+    sources: List[dict] = Field(default_factory=list)
 
 
 class RecallOutput(BaseModel):
     query_id: str
     nodes: List[RecallNode]
     markdown: str
+    scope: str = "local"  # "local" | "constellation"
 
 
 class NoteOutput(BaseModel):
@@ -85,17 +88,22 @@ def build_mcp_server(deps: Deps) -> FastMCP:
         query: str, max_nodes: int = 12, max_tokens: int = 4000, wiki: str = "default"
     ) -> RecallOutput:
         """Fire the network for `query` via spreading activation; return what lit up."""
-        res = _wiki_ctx(deps, wiki).recall_engine.run(query, max_nodes=max_nodes, max_tokens=max_tokens)
+        ctx = _wiki_ctx(deps, wiki)
+        res = ctx.recall_engine.run(
+            query, max_nodes=max_nodes, max_tokens=max_tokens, vault_root=ctx.vault_root
+        )
         return RecallOutput(
             query_id=res.query_id,
             nodes=[
                 RecallNode(
                     id=h.id, title=h.title, path=h.path, kind=h.kind,
                     activation=h.activation, step=h.step, snippet=h.snippet,
+                    sources=list(getattr(h, "sources", []) or []),
                 )
                 for h in res.nodes
             ],
             markdown=res.markdown,
+            scope=getattr(res, "scope", "local"),
         )
 
     @mcp.tool()

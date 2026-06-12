@@ -15,12 +15,14 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
 
 from ..graph.graph import build_graph
-from ..storage.repos import Query
+from ..graph.parser import _WIKILINK_RE, parse_markdown
+from ..storage.repos import Query, note_id_for
 from .engine_v2 import GraphEngine
 from .seeds import select_seeds
 
@@ -34,6 +36,7 @@ class NodeHit:
     activation: float
     step: int
     snippet: str
+    sources: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -45,10 +48,83 @@ class RecallResult:
     seeds: dict = field(default_factory=dict)
     hebbian_updates: int = 0
     steps_used: int = 0
+    scope: str = "local"  # "local" | "constellation"
 
 
 def _snippet(text: str, n: int = 220) -> str:
     return (text or "").strip().replace("\n", " ")[:n]
+
+
+def resolve_sources(repos, vault_root, note) -> List[dict]:
+    """Provenance for one recalled note (spec §5.6 hard contract).
+
+    Collects the reference notes backing ``note``: the direct
+    ``note.source_ref`` (frontmatter ``source: refs/{ref_id}``) plus one hop
+    through ``[[refs/...]]`` wikilinks in the note body. Each hit reads
+    ``refs/{ref_id}.md`` frontmatter for the stored original:
+
+      stored      -> download_url = "/files/{stored}"
+      original    -> original_name
+      source_path -> source_path (absent on upload-pipeline refs -> None)
+
+    Returns dicts with exactly the keys
+    {ref_id, original_name, source_path, download_url, reference_note},
+    where reference_note is the note id of ``refs/{ref_id}.md``.
+    """
+    if note is None:
+        return []
+    root = Path(vault_root).resolve()
+    targets: List[str] = []
+    src_ref = str(note.source_ref or "").strip()
+    if src_ref.startswith("refs/"):
+        targets.append(src_ref)
+    for m in _WIKILINK_RE.finditer(note.content or ""):
+        target = m.group(1).strip()
+        if target.startswith("refs/"):
+            targets.append(target)
+
+    sources: List[dict] = []
+    seen: set = set()
+    for target in targets:
+        rel = target if target.endswith(".md") else f"{target}.md"
+        ref_id = Path(rel).stem
+        if ref_id in seen:
+            continue
+        seen.add(ref_id)
+        ref_path = (root / rel).resolve()
+        try:
+            ref_path.relative_to(root)  # reject traversal out of the vault
+        except ValueError:
+            continue
+        if not ref_path.is_file():
+            continue
+        try:
+            fm = parse_markdown(ref_path.read_text(encoding="utf-8")).frontmatter
+        except Exception:  # noqa: BLE001
+            continue
+        stored = fm.get("stored")
+        if not stored:
+            continue
+        ref_note = repos.notes.get(note_id_for(rel))
+        source_path = fm.get("source_path")
+        sources.append(
+            {
+                "ref_id": ref_id,
+                "original_name": str(fm.get("original") or stored),
+                "source_path": str(source_path) if source_path else None,
+                "download_url": f"/files/{stored}",
+                "reference_note": ref_note.id if ref_note is not None else note_id_for(rel),
+            }
+        )
+    return sources
+
+
+def _sources_line(sources: List[dict]) -> str:
+    """'Sources: [name](url), ...' markdown tail for one node section."""
+    if not sources:
+        return ""
+    links = ", ".join(f"[{s['original_name']}]({s['download_url']})" for s in sources)
+    return f"Sources: {links}\n\n"
 
 
 def _pack_f32(a: np.ndarray) -> bytes:
@@ -219,11 +295,13 @@ class RecallEngine:
         max_nodes: Optional[int] = None,
         max_tokens: Optional[int] = None,
         recency_boost: bool = True,
+        vault_root: str | Path | None = None,
     ) -> RecallResult:
         act_cfg = self.cfg.activation
         max_nodes = max_nodes or act_cfg.max_nodes
         max_tokens = max_tokens or 4000
         query_id = str(uuid.uuid4())
+        vr = Path(vault_root) if vault_root is not None else Path(self.cfg.vault.path).expanduser()
 
         q_vec = self._embed_query(text)
 
@@ -281,6 +359,7 @@ class RecallEngine:
                 continue
             ranks[note_id] = rank + 1
             step = result.first_fired_step.get(note_id, -1)
+            sources = resolve_sources(self.repos, vr, note)
             hits.append(
                 NodeHit(
                     id=note_id,
@@ -290,9 +369,13 @@ class RecallEngine:
                     activation=float(activation),
                     step=step,
                     snippet=_snippet(note.content or ""),
+                    sources=sources,
                 )
             )
-            chunk = f"## {note.title or note.rel_path}\n\n{note.content or ''}\n\n"
+            chunk = (
+                f"## {note.title or note.rel_path}\n\n{note.content or ''}\n\n"
+                f"{_sources_line(sources)}"
+            )
             if used + len(chunk) <= char_budget:
                 md_parts.append(chunk)
                 used += len(chunk)
