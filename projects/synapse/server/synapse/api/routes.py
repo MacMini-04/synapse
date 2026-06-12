@@ -213,6 +213,26 @@ def _neighbors(repos, note_id: str):
     return out
 
 
+def _note_event(request: Request, ctx, wiki: str, kind: str, rel_path: str) -> None:
+    """Emit a note_* event and refresh the wiki's index listing (spec §5.3).
+
+    No-op on legacy single-wiki boots (no registry => plain app.state ctx
+    without a sync_lock). Never raises.
+    """
+    reg = getattr(request.app.state, "registry", None)
+    if reg is None or getattr(ctx, "sync_lock", None) is None:
+        return
+    try:
+        verb = kind.split("_", 1)[1]
+        reg.events.emit(wiki, kind, f"note {verb}: {rel_path}", subject=rel_path)
+        from ..wikis.indexnotes import regenerate_index
+
+        with ctx.sync_lock:
+            regenerate_index(reg, ctx)
+    except Exception:  # noqa: BLE001
+        log.exception("note event/index refresh failed for wiki %r", wiki)
+
+
 @router.get("/notes", response_model=list[NoteSummary])
 def list_notes(request: Request, wiki: str = WIKI_PARAM) -> list[NoteSummary]:
     repos = _ctx(request, wiki).repos
@@ -255,6 +275,7 @@ def update_note(
     indexer.index_file(abs_path)
     indexer.rebuild_edges()
     invalidate_graph()
+    _note_event(request, st, wiki, "note_updated", n.rel_path)
     updated = repos.notes.get(note_id)
     return NoteResponse(
         id=updated.id, path=updated.rel_path, title=updated.title, tags=updated.tags,
@@ -282,6 +303,7 @@ def create_note(request: Request, body: NoteCreateRequest, wiki: str = WIKI_PARA
     indexer.index_file(abs_path)
     indexer.rebuild_edges()
     invalidate_graph()
+    _note_event(request, st, wiki, "note_created", rel)
     n = repos.notes.get(note_id_for(rel))
     return NoteResponse(
         id=n.id, path=n.rel_path, title=n.title, tags=n.tags, kind=n.kind,
@@ -305,6 +327,7 @@ def delete_note(request: Request, note_id: str, wiki: str = WIKI_PARAM) -> None:
     indexer.delete_file(abs_path)
     indexer.rebuild_edges()
     invalidate_graph()
+    _note_event(request, st, wiki, "note_deleted", n.rel_path)
 
 
 # ----------------------------------------------------------------- upload

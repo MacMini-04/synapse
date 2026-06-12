@@ -113,6 +113,9 @@ class WikiRegistry:
                 self.contexts[rec.id] = self._build_context(rec)
             except Exception:  # noqa: BLE001
                 log.exception("failed to load wiki %r — skipping", rec.id)
+        from . import indexnotes
+
+        indexnotes.regenerate_master_index(self, force=True)
 
     def ensure_master(self) -> None:
         """Create the reserved master wiki and its structural bridges.
@@ -283,6 +286,9 @@ class WikiRegistry:
         if self.cfg.vault.watch:
             self.start_watchers()
         self.events.emit(wid, "wiki_created", f"wiki '{rec.name}' created", subject=wid)
+        from . import indexnotes
+
+        indexnotes.regenerate_master_index(self)
         return ctx
 
     def delete(self, wiki_id: str) -> None:
@@ -304,3 +310,6 @@ class WikiRegistry:
         self.meta.delete_wiki(wiki_id)
         self.events.emit(wiki_id, "wiki_deleted", f"wiki '{wiki_id}' deleted", subject=wiki_id)
         # The wiki's data directory is intentionally left on disk for safety.
+        from . import indexnotes
+
+        indexnotes.regenerate_master_index(self)

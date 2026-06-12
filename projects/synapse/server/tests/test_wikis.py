@@ -52,8 +52,8 @@ def test_wiki_crud_and_isolation(client):
 
     default_notes = client.get("/api/notes", headers=AUTH).json()
     work_notes = client.get(f"/api/notes?wiki={wid}", headers=AUTH).json()
-    assert {n["title"] for n in default_notes} == {"Default brain"}
-    assert {n["title"] for n in work_notes} == {"Work brain"}
+    assert {n["title"] for n in default_notes if n["kind"] != "index"} == {"Default brain"}
+    assert {n["title"] for n in work_notes if n["kind"] != "index"} == {"Work brain"}
 
     # Recall is scoped to the cluster.
     rec = client.post(f"/api/recall?wiki={wid}", headers=AUTH, json={"query": "work brain"})
@@ -96,9 +96,10 @@ def test_bridges_and_merged_graph(client):
     node_ids = {n["id"] for n in merged["nodes"]}
     assert f"default:{a['id']}" in node_ids and f"team:{b['id']}" in node_ids
     bridge_edges = [e for e in merged["edges"] if e["type"] == "bridge"]
-    # structural master bridges do not appear until master has an index note (Task 20)
-    assert len(bridge_edges) == 1
-    assert bridge_edges[0]["source"] == f"default:{a['id']}"
+    # 4 structural (master<->default + master<->team) + 1 user-created default->team
+    assert len(bridge_edges) == 5
+    user_edge = [e for e in bridge_edges if e["source"] == f"default:{a['id']}"]
+    assert len(user_edge) == 1
 
     # Bad note -> 404
     bad = client.post(
@@ -206,13 +207,13 @@ def test_librarian_claim_and_complete(client):
     assert r.status_code == 201, r.text
     task_id = r.json()["id"]
 
-    claimed = client.get("/api/librarian/tasks?agent=test-agent", headers=AUTH).json()["task"]
+    claimed = client.get("/api/librarian/tasks?types=summarize&agent=test-agent", headers=AUTH).json()["task"]
     assert claimed["id"] == task_id
     assert claimed["status"] == "claimed"
     assert claimed["claimed_by"] == "test-agent"
 
-    # Queue is empty for the next poller while the task is claimed.
-    assert client.get("/api/librarian/tasks", headers=AUTH).json()["task"] is None
+    # No more summarize work for the next poller while the task is claimed.
+    assert client.get("/api/librarian/tasks?types=summarize", headers=AUTH).json()["task"] is None
 
     r = client.post(
         f"/api/librarian/complete/{task_id}", headers=AUTH,
@@ -327,7 +328,7 @@ def test_activity_agents_derived_from_claims(client):
     a = client.get("/api/librarian/activity", headers=AUTH).json()
     assert a["agents"] == [] and "workers" not in a
 
-    claimed = client.get("/api/librarian/tasks?agent=ext", headers=AUTH).json()["task"]
+    claimed = client.get("/api/librarian/tasks?types=tag&agent=ext", headers=AUTH).json()["task"]
     a = client.get("/api/librarian/activity", headers=AUTH).json()
     assert a["agents"] == [
         {
@@ -397,7 +398,7 @@ def test_complete_invalid_result_keeps_task_claimed(client):
         "/api/librarian/tasks", headers=AUTH,
         json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "t.md"}},
     )
-    claimed = client.get("/api/librarian/tasks?agent=a1", headers=AUTH).json()["task"]
+    claimed = client.get("/api/librarian/tasks?types=tag&agent=a1", headers=AUTH).json()["task"]
 
     # Empty body: neither result nor error -> 422, still claimed.
     assert client.post(
@@ -453,7 +454,7 @@ def test_complete_emits_task_events(client):
         "/api/librarian/tasks", headers=AUTH,
         json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "ev.md"}},
     )
-    t = client.get("/api/librarian/tasks?agent=evt", headers=AUTH).json()["task"]
+    t = client.get("/api/librarian/tasks?types=tag&agent=evt", headers=AUTH).json()["task"]
     client.post(f"/api/librarian/complete/{t['id']}", headers=AUTH,
                 json={"result": {"tags": ["x"]}})
     events = client.app.state.registry.events.list(wiki="default", kinds=["task_completed"])

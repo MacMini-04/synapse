@@ -164,6 +164,7 @@ def regenerate_index(registry, ctx) -> None:
                 subject=INDEX_PATH,
             )
         _enqueue_enrichment_if_needed(registry, ctx, new_text)
+        mark_master_dirty()
     except Exception:  # noqa: BLE001
         log.exception("index regeneration failed for wiki %r", ctx.id)
 
@@ -266,3 +267,116 @@ def _enqueue_enrichment_if_needed(registry, ctx, text: str) -> None:
         )
     except Exception:  # noqa: BLE001
         log.exception("enrich_index enqueue failed for wiki %r", ctx.id)
+
+
+# --------------------------------------------------------------- master index
+MASTER_REGEN_DEBOUNCE_SECONDS = 5.0
+_master_dirty = False
+_master_last_regen = 0.0
+
+
+def mark_master_dirty() -> None:
+    """Flag the master index for the next debounced rebuild (sync-loop tick)."""
+    global _master_dirty
+    _master_dirty = True
+
+
+def master_regen_due() -> bool:
+    return _master_dirty and (
+        time.monotonic() - _master_last_regen >= MASTER_REGEN_DEBOUNCE_SECONDS
+    )
+
+
+def _master_catalog(registry) -> str:
+    idx_id = note_id_for(INDEX_PATH)
+    wikis = sorted(
+        (r for r in registry.meta.list_wikis() if r.id != "master"),
+        key=lambda r: r.id,
+    )
+    lines: list[str] = []
+    total = 0
+    for rec in wikis:
+        ctx = registry.contexts.get(rec.id)
+        if ctx is None:
+            continue
+        locked = ctx.sync_lock.acquire(timeout=5.0)  # read-only, one wiki at a time
+        try:
+            notes = [n for n in ctx.repos.notes.list() if n.kind != "index"]
+        finally:
+            if locked:
+                ctx.sync_lock.release()
+        total += len(notes)
+        sc = rec.sync_config or {}
+        source = sc.get("url") or sc.get("bucket") or sc.get("path") or "none"
+        lines += [
+            f"## {rec.name} ({rec.id})",
+            "",
+            f"- Source: {source}",
+            f"- Sync: {(rec.sync_status or {}).get('state', 'idle')}",
+            f"- Notes: {len(notes)}",
+            f"- [Cluster index](/note/{idx_id}?wiki={rec.id})",
+            "",
+        ]
+        if len(notes) > MASTER_ROLLUP_THRESHOLD:
+            folders: dict[str, int] = {}
+            for n in notes:
+                top = n.rel_path.split("/", 1)[0] + "/" if "/" in n.rel_path else "(root)"
+                folders[top] = folders.get(top, 0) + 1
+            lines += [f"- {f} — {folders[f]} notes" for f in sorted(folders)]
+            lines += [
+                "",
+                f"Full list in the [cluster index](/note/{idx_id}?wiki={rec.id}).",
+            ]
+        else:
+            lines += [
+                f"- [{n.title or n.rel_path}](/note/{n.id}?wiki={rec.id})"
+                for n in sorted(notes, key=lambda x: x.rel_path)
+            ]
+        lines.append("")
+    cluster_word = "cluster" if len(wikis) == 1 else "clusters"
+    lines.append(f"**Constellation:** {len(wikis)} {cluster_word} · {total} notes")
+    return "\n".join(lines)
+
+
+def regenerate_master_index(registry, *, force: bool = False) -> None:
+    """Rebuild the master catalog index. Debounced to one regen per 5s.
+
+    Within the debounce window the call just marks the master dirty; the sync
+    loop flushes it once ``master_regen_due()``. ``force=True`` (boot, tests)
+    bypasses the debounce. Never raises.
+    """
+    global _master_dirty, _master_last_regen
+    now = time.monotonic()
+    if not force and now - _master_last_regen < MASTER_REGEN_DEBOUNCE_SECONDS:
+        _master_dirty = True
+        return
+    mctx = registry.contexts.get("master")
+    if mctx is None:
+        return
+    _master_dirty = False
+    _master_last_regen = now
+    try:
+        abs_path = mctx.vault_root / INDEX_PATH
+        existed = abs_path.exists()
+        text = (
+            abs_path.read_text(encoding="utf-8") if existed else _index_skeleton("Master")
+        )
+        new_text = _replace_region(
+            text, LISTING_START, LISTING_END, _master_catalog(registry)
+        )
+        if new_text != text or not existed:
+            locked = mctx.sync_lock.acquire(timeout=5.0)
+            try:
+                abs_path.parent.mkdir(parents=True, exist_ok=True)
+                abs_path.write_text(new_text, encoding="utf-8")
+                mctx.indexer.index_file(abs_path)
+            finally:
+                if locked:
+                    mctx.sync_lock.release()
+            invalidate_graph()
+            registry.events.emit(
+                "master", "index_updated", "master index regenerated",
+                subject=INDEX_PATH,
+            )
+    except Exception:  # noqa: BLE001
+        log.exception("master index regeneration failed")

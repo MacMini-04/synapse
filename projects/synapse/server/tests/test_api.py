@@ -128,3 +128,31 @@ def test_events_limit_clamped_and_auth_required(client):
     r = client.get("/api/events?limit=99999", headers=AUTH)
     assert r.status_code == 200  # clamped to 500 server-side, not a 422
     assert len(r.json()["events"]) <= 500
+
+
+# ---------------------------------------------- note CRUD events + index refresh
+def test_note_crud_emits_events_and_refreshes_index(client):
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "alpha.md", "content": "# Alpha\nBody."}
+    ).json()
+    feed = client.get("/api/events?kinds=note_created", headers=AUTH).json()["events"]
+    assert any(e["subject"] == "alpha.md" for e in feed)
+
+    # The index listing was regenerated and now lists the new note.
+    notes = client.get("/api/notes", headers=AUTH).json()
+    idx = next(n for n in notes if n["path"] == "index.md")
+    assert idx["kind"] == "index"
+    content = client.get(f"/api/notes/{idx['id']}", headers=AUTH).json()["content"]
+    assert "[[alpha|Alpha]]" in content
+
+    client.put(
+        f"/api/notes/{note['id']}", headers=AUTH, json={"content": "# Alpha\nNew body."}
+    )
+    feed = client.get("/api/events?kinds=note_updated", headers=AUTH).json()["events"]
+    assert any(e["subject"] == "alpha.md" for e in feed)
+
+    assert client.delete(f"/api/notes/{note['id']}", headers=AUTH).status_code == 204
+    feed = client.get("/api/events?kinds=note_deleted", headers=AUTH).json()["events"]
+    assert any(e["subject"] == "alpha.md" for e in feed)
+    content = client.get(f"/api/notes/{idx['id']}", headers=AUTH).json()["content"]
+    assert "[[alpha|" not in content

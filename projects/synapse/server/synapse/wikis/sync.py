@@ -232,6 +232,10 @@ def start_sync_thread(registry, interval_seconds: int) -> dict:
                         sync_wiki(registry, ctx)
                     except Exception:  # noqa: BLE001
                         log.exception("background sync failed for wiki %r", ctx.id)
+                from . import indexnotes
+
+                if indexnotes.master_regen_due():
+                    indexnotes.regenerate_master_index(registry)
             time.sleep(1.0)
 
     t = threading.Thread(target=_loop, daemon=True, name="wiki-sync")
