@@ -107,6 +107,7 @@ export interface LibrarianTask {
   id: string;
   wiki_id: string;
   task_type: string;
+  payload?: Record<string, unknown> | null;
   status: LibrarianStatus;
   claimed_by?: string | null;
   created_at: number;
@@ -173,7 +174,8 @@ export const API = {
   updateNote: (id: string, content: string) => api.put<Note>(`/api/notes/${id}`, { content }).then((r) => r.data),
   createNote: (path: string, content: string) => api.post<Note>('/api/notes', { path, content }).then((r) => r.data),
   deleteNote: (id: string) => api.delete(`/api/notes/${id}`),
-  recall: (query: string) => api.post<RecallResponse>('/api/recall', { query }).then((r) => r.data),
+  recall: (query: string, scope: 'auto' | 'local' | 'all' = 'auto') =>
+    api.post<RecallResponse>('/api/recall', { query, scope }).then((r) => r.data),
   recalls: () => api.get<{ recalls: RecallHistoryItem[] }>('/api/recalls').then((r) => r.data.recalls),
   recallDetail: (id: string) => api.get<RecallDetail>(`/api/recall/${id}`).then((r) => r.data),
   setOutcome: (id: string, outcome: string) => api.post(`/api/recall/${id}/outcome`, { outcome }).then((r) => r.data),

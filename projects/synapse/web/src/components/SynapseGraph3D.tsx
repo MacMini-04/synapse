@@ -257,6 +257,7 @@ function GraphScene({
   wikiColors,
   clusterMeta,
   currentWiki,
+  pinnedId,
   librarianFocus,
   librarianRecent,
 }: {
@@ -267,6 +268,7 @@ function GraphScene({
   wikiColors?: Record<string, string>;
   clusterMeta?: Record<string, ClusterMetaEntry>;
   currentWiki?: string;
+  pinnedId?: string | null;
   librarianFocus?: Record<string, number>;
   librarianRecent?: Record<string, number>;
 }) {
@@ -288,6 +290,25 @@ function GraphScene({
 
   const pos = layout.pos;
   const clusteredMode = layout.clusters.length > 0;
+
+  // search / external selection pins the node's card in-scene
+  useEffect(() => {
+    if (pinnedId) setPinned(pinnedId);
+  }, [pinnedId]);
+
+  /* Index-orb sizes scale with what they anchor — a fixed-size orb dwarfs a
+     three-note cluster and vanishes in a dense one. */
+  const orbSizes = useMemo(() => {
+    const byWiki: Record<string, number> = {};
+    for (const c of layout.clusters) {
+      byWiki[c.id] = Math.min(1.5, Math.max(0.7, c.radius * 0.11));
+    }
+    return {
+      byWiki,
+      master: Math.min(3.2, Math.max(1.6, layout.sceneRadius * 0.055)),
+      single: Math.min(2.5, Math.max(0.9, 0.6 + Math.sqrt(data.nodes.length) * 0.16)),
+    };
+  }, [layout, data.nodes.length]);
 
   const validEdges = useMemo(() => {
     const nodeIds = new Set(data.nodes.map((n) => n.id));
@@ -548,11 +569,13 @@ function GraphScene({
       const a = act[i];
       const isFired = firing && a > 0;
       const isHi = hovered === n.id || pinned === n.id;
-      // index orbs: master dominates the origin; cluster indexes anchor their centers;
-      // the single-cluster view keeps the original 2.5 orb.
+      // index orbs: master dominates the origin; cluster indexes anchor their
+      // centers; sizes are relative to the scene (see orbSizes).
       const isMasterIndex = isIndex && (n.wiki === 'master' || n.id === '__index__');
       const baseS = isIndex
-        ? (clusteredMode ? (isMasterIndex ? 3.2 : 1.5) : 2.5)
+        ? (clusteredMode
+            ? (isMasterIndex ? orbSizes.master : (orbSizes.byWiki[n.wiki || ''] ?? 1.1))
+            : orbSizes.single)
         : 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
 
       /* ---------- idle micro-pulse envelope ---------- */
@@ -1016,6 +1039,7 @@ export default function SynapseGraph3D({
   wikiColors,
   clusterMeta,
   currentWiki,
+  pinnedId,
   librarianFocus,
   librarianRecent,
 }: {
@@ -1026,6 +1050,7 @@ export default function SynapseGraph3D({
   wikiColors?: Record<string, string>;
   clusterMeta?: Record<string, ClusterMetaEntry>;
   currentWiki?: string;
+  pinnedId?: string | null;
   librarianFocus?: Record<string, number>;
   librarianRecent?: Record<string, number>;
 }) {
@@ -1057,6 +1082,7 @@ export default function SynapseGraph3D({
             wikiColors={wikiColors}
             clusterMeta={clusterMeta}
             currentWiki={currentWiki}
+            pinnedId={pinnedId}
             librarianFocus={librarianFocus}
             librarianRecent={librarianRecent}
           />

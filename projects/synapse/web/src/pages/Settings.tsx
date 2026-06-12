@@ -346,10 +346,17 @@ function CreateClusterCard() {
 function LibrarianCard({ token }: { token: string }) {
   const o = origin();
   const wiki = useWiki();
+  const qc = useQueryClient();
+  const [openTask, setOpenTask] = useState<string | null>(null);
   const { data } = useQuery({
     queryKey: ['librarian-queue', wiki],
     queryFn: () => API.librarianQueue(wiki),
     refetchInterval: 6000,
+  });
+  const retry = useMutation({
+    mutationFn: (t: { wiki_id: string; task_type: string; payload: unknown }) =>
+      API.createLibrarianTask(t),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['librarian-queue', wiki] }),
   });
   const { data: activity } = useQuery({
     queryKey: ['librarian-activity'],
@@ -418,13 +425,51 @@ function LibrarianCard({ token }: { token: string }) {
       {tasks.length > 0 && (
         <div style={{ marginTop: 14 }}>
           {tasks.map((t) => (
-            <div className="task-row" key={t.id}>
-              <span className={`status-pill ${t.status}`}>{t.status}</span>
-              <span className="task-type mono">{t.task_type}</span>
-              <span className="task-err muted" title={t.error || undefined}>{t.error || ''}</span>
-              <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
-                {timeAgo(t.completed_at || t.created_at)}
-              </span>
+            <div key={t.id}>
+              <div
+                className="task-row"
+                style={{ cursor: 'pointer' }}
+                title="click to inspect"
+                onClick={() => setOpenTask(openTask === t.id ? null : t.id)}
+              >
+                <span className={`status-pill ${t.status}`}>{t.status}</span>
+                <span className="task-type mono">{t.task_type}</span>
+                <span className="task-err muted" title={t.error || undefined}>{t.error || ''}</span>
+                <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                  {timeAgo(t.completed_at || t.created_at)}
+                </span>
+              </div>
+              {openTask === t.id && (
+                <div
+                  style={{
+                    margin: '2px 0 8px', padding: '10px 12px', borderRadius: 8,
+                    border: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)',
+                  }}
+                >
+                  <div className="mono muted" style={{ fontSize: 10, marginBottom: 4 }}>
+                    {t.id} · {t.wiki_id}{t.claimed_by ? ` · claimed by ${t.claimed_by}` : ''}
+                  </div>
+                  <div className="markdown">
+                    <pre style={{ margin: 0, fontSize: 11 }}>{JSON.stringify(t.payload ?? {}, null, 2)}</pre>
+                  </div>
+                  {t.error && (
+                    <div style={{ color: 'var(--bad)', fontSize: 12, marginTop: 6 }}>{t.error}</div>
+                  )}
+                  {t.status === 'failed' && (
+                    <button
+                      className="ghost"
+                      style={{ marginTop: 8 }}
+                      disabled={retry.isPending}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        retry.mutate({ wiki_id: t.wiki_id, task_type: t.task_type, payload: t.payload ?? {} });
+                      }}
+                    >
+                      {retry.isPending ? 'requeuing…' : '↻ retry — requeue this task'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           ))}
         </div>

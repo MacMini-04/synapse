@@ -814,3 +814,30 @@ input[type='range']::-webkit-slider-thumb {
 .librarian-chip { display: inline-flex; align-items: center; gap: 7px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.04em; color: var(--gold); border: 1px solid rgba(212, 168, 67, 0.35); padding: 4px 11px; border-radius: 999px; background: rgba(212, 168, 67, 0.08); white-space: nowrap; }
 .librarian-chip .pulse-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fire); animation: chipPulse 1.6s ease-in-out infinite; }
 @keyframes chipPulse { 0%, 100% { opacity: 0.4; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
+
+/* activity feed: lines that name a note open it */
+.event-link:hover div { color: var(--gold); }
+
+/* graph note search */
+.graph-search { position: relative; }
+.graph-search input {
+  width: 210px; font-family: var(--font-mono); font-size: 12px;
+  padding: 6px 12px; border-radius: 999px;
+}
+.graph-search .results {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
+  min-width: 260px; max-height: 300px; overflow-y: auto;
+  background: var(--panel, #0d0f12); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  padding: 4px;
+}
+.graph-search .results button {
+  display: block; width: 100%; text-align: left; background: transparent;
+  border: 0; cursor: pointer; padding: 7px 10px; border-radius: 7px;
+  font-size: 12.5px; color: var(--text, #c9d0d8);
+}
+.graph-search .results button:hover { background: rgba(212, 168, 67, 0.1); color: var(--gold); }
+.graph-search .results .kindtag {
+  font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.07em;
+  text-transform: uppercase; color: var(--muted); margin-left: 8px;
+}

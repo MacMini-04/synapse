@@ -47,11 +47,30 @@ function IdlePanel() {
   );
 }
 
+type RecallScope = 'auto' | 'local' | 'all';
+const SCOPE_KEY = 'synapse_recall_scope';
+
+function getStoredRecallScope(): RecallScope {
+  try {
+    const s = localStorage.getItem(SCOPE_KEY);
+    return s === 'local' || s === 'all' ? s : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+const SCOPE_HINTS: Record<RecallScope, string> = {
+  auto: 'this cluster first — reaches across the constellation only when the local answer is weak',
+  local: 'this cluster only, never escalates',
+  all: 'the whole constellation at once, bridges included',
+};
+
 export default function RecallPage() {
   const qc = useQueryClient();
   const wiki = useWiki();
   const { data: graph } = useQuery({ queryKey: ['graph'], queryFn: () => API.graph() });
   const [query, setQuery] = useState('');
+  const [scope, setScopeState] = useState<RecallScope>(getStoredRecallScope);
   const [res, setRes] = useState<RecallResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState(0);
@@ -61,12 +80,17 @@ export default function RecallPage() {
 
   const steps = res?.trace?.length ?? 0;
 
+  const setScope = (s: RecallScope) => {
+    setScopeState(s);
+    try { localStorage.setItem(SCOPE_KEY, s); } catch { /* private mode */ }
+  };
+
   async function run() {
     if (!query.trim()) return;
     setBusy(true);
     setOutcome(null);
     try {
-      const r = await API.recall(query.trim());
+      const r = await API.recall(query.trim(), scope);
       setRes(r);
       setStep(Math.max(0, (r.trace?.length ?? 1) - 1));
       qc.invalidateQueries({ queryKey: ['recalls'] });
@@ -114,6 +138,23 @@ export default function RecallPage() {
               onKeyDown={(e) => e.key === 'Enter' && run()}
             />
             <button className="primary" onClick={run} disabled={busy}>{busy ? 'Firing…' : 'Recall'}</button>
+          </div>
+          <div className="controls" style={{ marginTop: 10, alignItems: 'center', gap: 10 }}>
+            <div className="seg" role="tablist" aria-label="recall scope">
+              {(['auto', 'local', 'all'] as RecallScope[]).map((s) => (
+                <button
+                  type="button"
+                  key={s}
+                  role="tab"
+                  aria-selected={scope === s}
+                  className={scope === s ? 'on' : ''}
+                  onClick={() => setScope(s)}
+                >
+                  {s === 'all' ? 'constellation' : s}
+                </button>
+              ))}
+            </div>
+            <span className="muted" style={{ fontSize: 12 }}>{SCOPE_HINTS[scope]}</span>
           </div>
           {steps > 0 && (
             <div className="controls" style={{ marginTop: 12 }}>

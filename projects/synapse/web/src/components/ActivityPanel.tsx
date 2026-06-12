@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { Link } from 'react-router-dom';
 import { API, type SynapseEvent, type Wiki } from '../lib/api';
 import { timeAgo } from '../lib/time';
 
 const COLLAPSE_KEY = 'synapse_activity_collapsed';
-const MAX_FEED = 300; // ring buffer — old entries fall off the top
+const MAX_FEED = 300;     // ring buffer — old entries fall off the top
+const BACKFILL_SHOWN = 50; // history shown on first load (cursor starts at 0)
+
+/** The note an event is about, from the server-stamped meta — clickable. */
+function eventNoteId(e: SynapseEvent): string | null {
+  const meta = (e.meta || {}) as { note_id?: unknown; note_ids?: unknown };
+  if (typeof meta.note_id === 'string') return meta.note_id;
+  if (Array.isArray(meta.note_ids) && typeof meta.note_ids[0] === 'string') return meta.note_ids[0];
+  return null;
+}
 
 /** kind → filter-chip group */
 const KIND_GROUPS: Record<string, string[]> = {
@@ -70,9 +80,12 @@ export default function ActivityPanel({
   const onEventsRef = useRef(onEvents); // the poll effect mounts once — always call the latest
   onEventsRef.current = onEvents;
 
-  /* ---- 2s cursor poll: only fetch what we have not seen yet */
+  /* ---- 2s cursor poll: only fetch what we have not seen yet. The first
+     batch is history (cursor starts at 0): show only the newest slice and
+     never lift it to onEvents — old events must not glow on page load. */
   useEffect(() => {
     let alive = true;
+    let backfilled = false;
     const tick = async () => {
       try {
         const r = await API.getEvents({ since_id: lastId.current, limit: 200 });
@@ -80,9 +93,12 @@ export default function ActivityPanel({
         if (!alive || !r || !Array.isArray(r.events)) return;
         for (const e of r.events) if (typeof e.id === 'number' && e.id > lastId.current) lastId.current = e.id;
         if (typeof r.last_id === 'number' && r.last_id > lastId.current) lastId.current = r.last_id;
+        const isBackfill = !backfilled;
+        backfilled = true;
         if (r.events.length > 0) {
-          setEvents((prev) => [...prev, ...r.events].slice(-MAX_FEED));
-          onEventsRef.current?.(r.events);
+          const batch = isBackfill ? r.events.slice(-BACKFILL_SHOWN) : r.events;
+          setEvents((prev) => [...prev, ...batch].slice(-MAX_FEED));
+          if (!isBackfill) onEventsRef.current?.(r.events);
         }
       } catch {
         /* server unreachable / restarting — try again on the next tick */
@@ -194,26 +210,43 @@ export default function ActivityPanel({
             Nothing yet — events appear here as the constellation works.
           </div>
         )}
-        {visible.map((e) => (
-          <div key={e.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
-            <div className="row" style={{ alignItems: 'baseline', gap: 6 }}>
-              <span
-                className="mono"
-                style={{ fontSize: 10, letterSpacing: '0.06em', textTransform: 'uppercase', color: kindColor(e.kind), flexShrink: 0 }}
-              >
-                {e.kind.replace(/_/g, ' ')}
-              </span>
-              <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto', flexShrink: 0 }}>
-                {timeAgo(e.ts)}
-              </span>
-            </div>
+        {visible.map((e) => {
+          const noteId = eventNoteId(e);
+          const line = (
             <div style={{ fontSize: 12, lineHeight: 1.45, overflowWrap: 'anywhere' }}>{e.line}</div>
-            <div className="mono muted" style={{ fontSize: 10 }}>
-              {e.wiki_id}
-              {e.actor && e.actor !== 'server' ? ` · ${e.actor}` : ''}
+          );
+          return (
+            <div key={e.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
+              <div className="row" style={{ alignItems: 'baseline', gap: 6 }}>
+                <span
+                  className="mono"
+                  style={{ fontSize: 10, letterSpacing: '0.06em', textTransform: 'uppercase', color: kindColor(e.kind), flexShrink: 0 }}
+                >
+                  {e.kind.replace(/_/g, ' ')}
+                </span>
+                <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto', flexShrink: 0 }}>
+                  {timeAgo(e.ts)}
+                </span>
+              </div>
+              {noteId ? (
+                <Link
+                  to={`/note/${encodeURIComponent(noteId)}?wiki=${encodeURIComponent(e.wiki_id)}`}
+                  className="event-link"
+                  title="open the note this event touched"
+                  style={{ color: 'inherit', textDecoration: 'none', display: 'block' }}
+                >
+                  {line}
+                </Link>
+              ) : (
+                line
+              )}
+              <div className="mono muted" style={{ fontSize: 10 }}>
+                {e.wiki_id}
+                {e.actor && e.actor !== 'server' ? ` · ${e.actor}` : ''}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </aside>
   );

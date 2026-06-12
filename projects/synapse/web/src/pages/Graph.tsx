@@ -70,6 +70,8 @@ export default function GraphPage() {
   const navigate = useNavigate();
   const wiki = useWiki();
   const [scope, setScopeState] = useState<Scope>(getStoredScope);
+  const [search, setSearch] = useState('');
+  const [searchPin, setSearchPin] = useState<string | null>(null);
   const constellation = scope === 'constellation';
   const setScope = (s: Scope) => {
     setScopeState(s);
@@ -169,6 +171,15 @@ export default function GraphPage() {
     }
   };
 
+  // find a neuron by name — top matches, pins its card in the scene
+  const matches = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q || !data) return [];
+    return data.nodes
+      .filter((n) => n.id !== '__index__' && (n.label || n.id).toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [search, data]);
+
   return (
     <div className="col" style={{ height: '100%' }}>
       <div className="row graph-head" style={{ alignItems: 'flex-end', justifyContent: 'space-between', flexShrink: 0 }}>
@@ -181,6 +192,30 @@ export default function GraphPage() {
               <i className="pulse-dot" /> {agentCount} agent{agentCount === 1 ? '' : 's'} working
             </span>
           )}
+          <div className="graph-search">
+            <input
+              placeholder="find a neuron…"
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setSearchPin(null); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setSearch('');
+                if (e.key === 'Enter' && matches[0]) { setSearchPin(matches[0].id); setSearch(''); }
+              }}
+              aria-label="find a neuron by name"
+            />
+            {matches.length > 0 && (
+              <div className="results" role="listbox">
+                {matches.map((n) => (
+                  <button key={n.id} onClick={() => { setSearchPin(n.id); setSearch(''); }}>
+                    {n.label || n.id}
+                    <span className="kindtag">
+                      {n.kind}{constellation && n.wiki ? ` · ${n.wiki}` : ''}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <div className="scope-toggle" role="tablist" aria-label="graph scope">
             <button role="tab" aria-selected={!constellation} className={!constellation ? 'on' : ''} onClick={() => setScope('cluster')}>
               cluster
@@ -226,6 +261,7 @@ export default function GraphPage() {
               wikiColors={constellation ? wikiColors : undefined}
               clusterMeta={clusterMeta}
               currentWiki={wiki}
+              pinnedId={searchPin}
               librarianFocus={focus}
               librarianRecent={recent}
             />
