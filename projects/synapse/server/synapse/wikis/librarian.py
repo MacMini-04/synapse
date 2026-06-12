@@ -16,7 +16,8 @@ from typing import List, Optional
 
 log = logging.getLogger(__name__)
 
-TASK_TYPES = ("summarize", "tag", "link", "ingest", "digest")
+TASK_TYPES = ("summarize", "tag", "link", "extract", "enrich_index",
+              "bridge", "digest", "curate", "ingest")  # "ingest" kept for legacy enqueues
 
 
 def task_note_ids(task: dict) -> List[str]:
@@ -63,6 +64,14 @@ class LibrarianQueue:
             (task_id, wiki_id, task_type, json.dumps(payload), time.time()),
         )
         self.conn.commit()
+        # Feed entry on the same meta.db connection. Local import keeps the
+        # librarian<->events module edge lazy; EventLog.emit never raises
+        # (Phase 1), so a broken feed cannot break an enqueue.
+        from .events import EventLog
+
+        EventLog(self.conn).emit(
+            wiki_id, "task_queued", f"queued {task_type} for {wiki_id}", subject=task_id
+        )
         return self.get(task_id)
 
     def enqueue_if_absent(self, wiki_id: str, task_type: str, note_id: str, payload: dict) -> Optional[dict]:
@@ -207,3 +216,19 @@ def enqueue_after_ingest(queue: LibrarianQueue, wiki_id: str, summary, repos) ->
                 )
     except Exception:  # noqa: BLE001
         log.exception("librarian auto-enqueue failed")
+
+
+def requeue_extract(queue: LibrarianQueue, task: dict) -> Optional[dict]:
+    """Re-enqueue a failed extract task with attempts+1; None once attempts hit 3.
+
+    The attempt counter lives in the payload so HTTP agents can see it and the
+    queue table needs no new columns (spec §8: up to 3 re-queues, then the
+    source-mode reconciler marks the file failed)."""
+    payload = dict(task.get("payload") or {})
+    attempts = payload.get("attempts", 0)
+    if not isinstance(attempts, int):
+        attempts = 0
+    if attempts >= 3:
+        return None
+    payload["attempts"] = attempts + 1
+    return queue.enqueue(task["wiki_id"], "extract", payload)

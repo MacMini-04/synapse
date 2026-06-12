@@ -190,9 +190,12 @@ def test_git_sync_bad_url_surfaces_error(client, tmp_path):
 
 # ---------------------------------------------------------------- librarian
 def test_librarian_claim_and_complete(client):
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "n1.md", "content": "# N1\n\nBody text."}
+    ).json()
     r = client.post(
         "/api/librarian/tasks", headers=AUTH,
-        json={"task_type": "summarize", "payload": {"note_id": "n1"}},
+        json={"task_type": "summarize", "payload": {"note_id": note["id"], "path": "n1.md"}},
     )
     assert r.status_code == 201, r.text
     task_id = r.json()["id"]
@@ -205,12 +208,18 @@ def test_librarian_claim_and_complete(client):
     # Queue is empty for the next poller while the task is claimed.
     assert client.get("/api/librarian/tasks", headers=AUTH).json()["task"] is None
 
-    done = client.post(
+    r = client.post(
         f"/api/librarian/complete/{task_id}", headers=AUTH,
         json={"result": {"summary": "done"}},
-    ).json()
-    assert done["status"] == "done"
-    assert done["result"] == {"summary": "done"}
+    )
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["task"]["status"] == "done"
+    assert out["task"]["result"] == {"summary": "done"}
+    assert out["applied"] == {"note_id": note["id"], "summary": "done"}
+    # The apply layer wrote the Summary section into the note file.
+    content = client.get(f"/api/notes/{note['id']}", headers=AUTH).json()["content"]
+    assert "## Summary" in content and "done" in content
 
     # Completing twice conflicts; unknown task 404s.
     assert (
@@ -233,7 +242,8 @@ def test_librarian_failure_and_filters(client):
     failed = client.post(
         f"/api/librarian/complete/{t['id']}", headers=AUTH, json={"error": "boom"}
     ).json()
-    assert failed["status"] == "failed" and failed["error"] == "boom"
+    assert failed["task"]["status"] == "failed" and failed["task"]["error"] == "boom"
+    assert failed["applied"] is None
 
     assert (
         client.post(
@@ -347,3 +357,117 @@ def test_unknown_api_path_is_404_not_spa_fallback(client):
     r = client.get("/api/definitely-not-an-endpoint", headers=AUTH)
     assert r.status_code == 404
     assert "text/html" not in (r.headers.get("content-type") or "")
+
+
+def test_task_types_match_interfaces():
+    from synapse.wikis.librarian import TASK_TYPES
+
+    assert TASK_TYPES == (
+        "summarize", "tag", "link", "extract", "enrich_index",
+        "bridge", "digest", "curate", "ingest",
+    )
+
+
+def test_requeue_extract_increments_then_gives_up(queue):
+    from synapse.wikis.librarian import requeue_extract
+
+    task = {"wiki_id": "default", "task_type": "extract",
+            "payload": {"ref_id": "r1", "note_path": "files/x.md"}}
+    t1 = requeue_extract(queue, task)
+    assert t1["payload"]["attempts"] == 1 and t1["status"] == "pending"
+    t2 = requeue_extract(queue, t1)
+    assert t2["payload"]["attempts"] == 2
+    t3 = requeue_extract(queue, t2)
+    assert t3["payload"]["attempts"] == 3
+    assert requeue_extract(queue, t3) is None
+
+
+def test_complete_invalid_result_keeps_task_claimed(client):
+    """422 regression: a bad result must NOT fail or requeue the task."""
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "t.md", "content": "# T\n\nbody"}
+    ).json()
+    client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "t.md"}},
+    )
+    claimed = client.get("/api/librarian/tasks?agent=a1", headers=AUTH).json()["task"]
+
+    # Empty body: neither result nor error -> 422, still claimed.
+    assert client.post(
+        f"/api/librarian/complete/{claimed['id']}", headers=AUTH, json={}
+    ).status_code == 422
+
+    # Schema-invalid result -> 422 with reason, still claimed by a1.
+    r = client.post(
+        f"/api/librarian/complete/{claimed['id']}", headers=AUTH,
+        json={"result": {"tags": "not-a-list"}},
+    )
+    assert r.status_code == 422
+    assert "tags" in r.json()["detail"]
+    tasks = client.get("/api/librarian/queue", headers=AUTH).json()["tasks"]
+    row = next(t for t in tasks if t["id"] == claimed["id"])
+    assert row["status"] == "claimed" and row["claimed_by"] == "a1"
+
+    # The agent fixes the result and re-posts successfully.
+    r = client.post(
+        f"/api/librarian/complete/{claimed['id']}", headers=AUTH,
+        json={"result": {"tags": ["fixed"]}},
+    )
+    assert r.status_code == 200
+    assert r.json()["task"]["status"] == "done"
+    assert "fixed" in client.get(f"/api/notes/{note['id']}", headers=AUTH).json()["tags"]
+
+
+def test_extract_error_requeues_then_gives_up(client):
+    client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "extract",
+              "payload": {"ref_id": "abc123", "note_path": "files/x.md"}},
+    )
+    attempts_seen = []
+    for _ in range(4):
+        t = client.get("/api/librarian/tasks?types=extract&agent=e1", headers=AUTH).json()["task"]
+        assert t is not None, "extract task should have been requeued"
+        attempts_seen.append(t["payload"].get("attempts", 0))
+        r = client.post(f"/api/librarian/complete/{t['id']}", headers=AUTH, json={"error": "boom"})
+        assert r.status_code == 200
+        assert r.json()["task"]["status"] == "failed"
+    assert attempts_seen == [0, 1, 2, 3]
+    # Fourth failure (attempts=3) is final: nothing left to claim.
+    assert client.get("/api/librarian/tasks?types=extract", headers=AUTH).json()["task"] is None
+
+
+def test_complete_emits_task_events(client):
+    """task_completed / task_failed events (relies on Phase 1's EventLog)."""
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "ev.md", "content": "# Ev\n\nbody"}
+    ).json()
+    client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "ev.md"}},
+    )
+    t = client.get("/api/librarian/tasks?agent=evt", headers=AUTH).json()["task"]
+    client.post(f"/api/librarian/complete/{t['id']}", headers=AUTH,
+                json={"result": {"tags": ["x"]}})
+    events = client.app.state.registry.events.list(wiki="default", kinds=["task_completed"])
+    assert any(e["subject"] == t["id"] for e in events)
+
+    client.post("/api/librarian/tasks", headers=AUTH,
+                json={"task_type": "digest", "payload": {}})
+    t2 = client.get("/api/librarian/tasks?types=digest&agent=evt", headers=AUTH).json()["task"]
+    client.post(f"/api/librarian/complete/{t2['id']}", headers=AUTH, json={"error": "nope"})
+    events = client.app.state.registry.events.list(wiki="default", kinds=["task_failed"])
+    assert any(e["subject"] == t2["id"] for e in events)
+
+
+def test_enqueue_emits_task_queued_event(client):
+    """Every enqueue lands a task_queued event in the feed (Phase 1 EventLog)."""
+    r = client.post("/api/librarian/tasks", headers=AUTH,
+                    json={"task_type": "digest", "payload": {}})
+    assert r.status_code == 201
+    task_id = r.json()["id"]
+    feed = client.get("/api/events?kinds=task_queued", headers=AUTH).json()["events"]
+    hit = next(e for e in feed if e["subject"] == task_id)
+    assert hit["wiki_id"] == "default"
+    assert hit["line"] == "queued digest for default"

@@ -12,6 +12,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from ..wikis.librarian import requeue_extract
+from ..wikis.results import ResultError, apply_result
 from .auth import require_token
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,19 @@ def _queue(request: Request):
     if q is None:
         raise HTTPException(status_code=503, detail="librarian disabled")
     return q
+
+
+def _emit_event(request: Request, wiki_id: str, kind: str, line: str, *,
+                actor: str = "server", subject=None, meta=None) -> None:
+    """Emit an event if the registry has an EventLog (Phase 1); never raises."""
+    reg = getattr(request.app.state, "registry", None)
+    events = getattr(reg, "events", None)
+    if events is None:
+        return
+    try:
+        events.emit(wiki_id, kind, line, actor=actor, subject=subject, meta=meta)
+    except Exception:  # noqa: BLE001
+        log.exception("event emit failed")
 
 
 class TaskCreateRequest(BaseModel):
@@ -52,12 +67,62 @@ def poll_task(
 
 @router.post("/complete/{task_id}")
 def complete_task(request: Request, task_id: str, body: CompleteRequest) -> dict:
-    try:
-        return _queue(request).complete(task_id, result=body.result, error=body.error)
-    except KeyError:
+    """Apply an agent's result server-side, or record its failure.
+
+    404 unknown task; 409 task not claimed (or already finished); 422 invalid
+    result — the task STAYS claimed so the agent can fix and re-post (or time
+    out back to pending). Errors complete the task as failed; failed extract
+    tasks are re-enqueued up to 3 attempts.
+    """
+    queue = _queue(request)
+    task = queue.get(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="task not found")
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+    actor = f"agent:{task.get('claimed_by') or 'anonymous'}"
+
+    if body.error:
+        try:
+            done = queue.complete(task_id, error=body.error)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        requeued = None
+        if task["task_type"] == "extract":
+            requeued = requeue_extract(queue, task)
+        _emit_event(
+            request, task["wiki_id"], "task_failed",
+            f"{task['task_type']} task failed: {body.error}"[:200],
+            actor=actor, subject=task_id,
+            meta={"requeued": requeued["id"] if requeued else None},
+        )
+        return {"task": done, "applied": None}
+
+    if task["status"] != "claimed":
+        raise HTTPException(
+            status_code=409, detail=f"task is not claimed (status: {task['status']})"
+        )
+    if body.result is None:
+        # Stays claimed: the agent must send a result or an error.
+        raise HTTPException(status_code=422, detail="provide result or error")
+
+    reg = getattr(request.app.state, "registry", None)
+    if reg is None:
+        raise HTTPException(status_code=503, detail="wiki registry unavailable")
+    try:
+        ctx = reg.get(task["wiki_id"])
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"wiki {task['wiki_id']!r} not found")
+
+    try:
+        applied = apply_result(reg, ctx, task, body.result)
+    except ResultError as exc:
+        # Task stays claimed; the agent can fix the result and re-post.
+        raise HTTPException(status_code=422, detail=str(exc))
+    done = queue.complete(task_id, result=body.result)
+    _emit_event(
+        request, task["wiki_id"], "task_completed",
+        f"{task['task_type']} task completed", actor=actor, subject=task_id,
+    )
+    return {"task": done, "applied": applied}
 
 
 @router.post("/tasks", status_code=201)
