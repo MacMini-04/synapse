@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getToken, setToken } from '../lib/auth';
-import { API, mcpSnippet, type CreateWikiBody, type SyncType, type Wiki } from '../lib/api';
+import { API, mcpSnippet, type CreateWikiBody, type SyncMode, type SyncType, type Wiki } from '../lib/api';
 import { DEFAULT_WIKI, setWiki as activateWiki, useWiki } from '../lib/wiki';
 import { setTheme, useTheme } from '../lib/theme';
 import { timeAgo } from '../lib/time';
@@ -135,6 +135,9 @@ function CreateClusterCard() {
   const [idTouched, setIdTouched] = useState(false);
   const [color, setColor] = useState(PALETTE[0]);
   const [syncType, setSyncType] = useState<SyncType>('none');
+  const [mode, setMode] = useState<SyncMode>('vault');
+  const [include, setInclude] = useState('');
+  const [exclude, setExclude] = useState('');
   const [path, setPath] = useState('');
   const [url, setUrl] = useState('');
   const [branch, setBranch] = useState('');
@@ -144,13 +147,15 @@ function CreateClusterCard() {
   const [error, setError] = useState<string | null>(null);
 
   const slug = idTouched ? slugify(id) : slugify(name);
+  const sourceMode = syncType !== 'none' && mode === 'source';
 
   const create = useMutation({
     mutationFn: (body: CreateWikiBody) => API.createWiki(body),
     onSuccess: () => {
       setName(''); setId(''); setIdTouched(false);
       setPath(''); setUrl(''); setBranch(''); setBucket(''); setPrefix('');
-      setPush(false); setSyncType('none'); setError(null);
+      setPush(false); setSyncType('none'); setMode('vault');
+      setInclude(''); setExclude(''); setError(null);
       qc.invalidateQueries({ queryKey: ['wikis'] });
     },
     onError: (e: unknown) => {
@@ -170,15 +175,27 @@ function CreateClusterCard() {
     (syncType !== 'git' || url.trim().length > 0) &&
     (syncType !== 's3' || bucket.trim().length > 0);
 
+  /** comma-separated text → trimmed glob array */
+  function csv(s: string): string[] {
+    return s.split(',').map((x) => x.trim()).filter(Boolean);
+  }
+
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!ready || create.isPending) return;
     setError(null);
     const body: CreateWikiBody = { id: slug, name: name.trim(), color };
     if (syncType === 'local') body.sync = { type: 'local', path: path.trim() };
-    else if (syncType === 'git') body.sync = { type: 'git', url: url.trim(), branch: branch.trim() || undefined, push };
-    else if (syncType === 's3') body.sync = { type: 's3', bucket: bucket.trim(), prefix: prefix.trim() || undefined, push };
+    else if (syncType === 'git') body.sync = { type: 'git', url: url.trim(), branch: branch.trim() || undefined, push: sourceMode ? false : push };
+    else if (syncType === 's3') body.sync = { type: 's3', bucket: bucket.trim(), prefix: prefix.trim() || undefined, push: sourceMode ? false : push };
     else body.sync = { type: 'none' };
+    if (sourceMode && body.sync.type !== 'none') {
+      body.sync.mode = 'source';
+      const inc = csv(include);
+      const exc = csv(exclude);
+      if (inc.length > 0) body.sync.include = inc;
+      if (exc.length > 0) body.sync.exclude = exc;
+    }
     create.mutate(body);
   }
 
@@ -229,11 +246,42 @@ function CreateClusterCard() {
         </div>
         <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
           {syncType === 'none' && 'A standalone cluster — lives only on this server.'}
-          {syncType === 'local' && 'Index a folder of markdown in place; edits on disk are picked up live.'}
-          {syncType === 'git' && 'Clone a repo as the vault; pulls on a schedule, optionally commits & pushes back.'}
-          {syncType === 's3' && 'Mirror an S3 bucket/prefix into the vault, optionally pushing local changes up.'}
+          {syncType === 'local' && 'Index a folder in place; changes on disk are picked up live.'}
+          {syncType === 'git' && 'Clone a repo; pulls on a schedule, optionally commits & pushes back (vault mode).'}
+          {syncType === 's3' && 'Mirror an S3 bucket/prefix, optionally pushing local changes up (vault mode).'}
         </div>
       </div>
+
+      {syncType !== 'none' && (
+        <div className="field" style={{ marginTop: 12 }}>
+          <span className="flabel">cluster mode</span>
+          <div className="seg" role="tablist" aria-label="cluster mode">
+            {(['vault', 'source'] as SyncMode[]).map((m) => (
+              <button type="button" key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
+                {m}
+              </button>
+            ))}
+          </div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+            {mode === 'vault'
+              ? 'The source is a markdown vault — its files are the notes themselves.'
+              : 'The source holds raw files (code, PDFs, anything): each becomes a stored reference plus an agent-extracted file note, kept in live sync. Pull-only.'}
+          </div>
+        </div>
+      )}
+
+      {sourceMode && (
+        <div className="form-row" style={{ marginTop: 12 }}>
+          <div className="field" style={{ flex: 1 }}>
+            <label className="flabel" htmlFor="cl-include">include globs (comma-separated)</label>
+            <input id="cl-include" className="mono" value={include} onChange={(e) => setInclude(e.target.value)} placeholder="src/**, docs/**" />
+          </div>
+          <div className="field" style={{ flex: 1 }}>
+            <label className="flabel" htmlFor="cl-exclude">exclude globs (comma-separated)</label>
+            <input id="cl-exclude" className="mono" value={exclude} onChange={(e) => setExclude(e.target.value)} placeholder="**/*.lock, vendor/**" />
+          </div>
+        </div>
+      )}
 
       {syncType === 'local' && (
         <div className="field" style={{ marginTop: 12 }}>
@@ -251,10 +299,12 @@ function CreateClusterCard() {
             <label className="flabel" htmlFor="cl-branch">branch</label>
             <input id="cl-branch" className="mono" value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
           </div>
-          <label className="check">
-            <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} />
-            push back
-          </label>
+          {!sourceMode && (
+            <label className="check">
+              <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} />
+              push back
+            </label>
+          )}
         </div>
       )}
       {syncType === 's3' && (
@@ -267,10 +317,12 @@ function CreateClusterCard() {
             <label className="flabel" htmlFor="cl-prefix">prefix</label>
             <input id="cl-prefix" className="mono" value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="notes/" />
           </div>
-          <label className="check">
-            <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} />
-            push back
-          </label>
+          {!sourceMode && (
+            <label className="check">
+              <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} />
+              push back
+            </label>
+          )}
         </div>
       )}
 
@@ -304,26 +356,37 @@ function LibrarianCard({ token }: { token: string }) {
     queryFn: API.librarianActivity,
     refetchInterval: 4000,
   });
+  const { data: help } = useQuery({
+    queryKey: ['librarian-help'],
+    queryFn: API.getLibrarianHelp,
+    staleTime: 5 * 60 * 1000,
+  });
   const counts = data?.counts;
   const tasks = data?.tasks?.slice(0, 6) ?? [];
+  const taskTypes = help && help.task_types ? Object.keys(help.task_types) : [];
 
-  const snippet = [
-    '# Poll for work — atomically claims the oldest pending task',
-    `curl "${o}/api/librarian/tasks?agent=my-librarian" \\`,
-    `  -H "Authorization: Bearer ${token}"`,
+  const curl = [
+    '# 1. Claim the oldest pending task (long-poll up to 30s; abandoned claims re-queue)',
+    `curl "${o}/api/librarian/tasks?agent=my-librarian&wait=30" \\`,
+    `  -H "Authorization: Bearer ${token || '<token>'}"`,
     '',
-    '# Finish (or fail) a claimed task',
+    '# 2. Do the work, then post the typed result back — the server validates & applies it',
     `curl -X POST "${o}/api/librarian/complete/<task_id>" \\`,
-    `  -H "Authorization: Bearer ${token}" \\`,
-    `  -H "Content-Type: application/json" -d '{"result":"…"}'`,
+    `  -H "Authorization: Bearer ${token || '<token>'}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{"result": {"summary": "One-paragraph summary of the note."}}'`,
+    '',
+    '# Bad result? 422 + reason; the task stays claimed — fix it and re-post.',
+    `# Per-type payload/result schemas + worked examples: GET ${o}/api/librarian/help`,
   ].join('\n');
 
   return (
     <div className="card rise" style={{ animationDelay: '0.2s' }}>
       <h3>Librarian</h3>
       <p className="muted" style={{ marginTop: 0 }}>
-        A background work queue for agent librarians — tagging bare notes, summarizing references,
-        weaving links. Tasks are claimed atomically over HTTP and re-queued if abandoned.
+        All librarian work is done by external agents over HTTP: claim a task with a GET, post the
+        finished work back, and the server validates and applies it. No built-in workers — anything
+        that can curl can be a librarian.
       </p>
       <div className="queue-counts">
         {(['pending', 'claimed', 'done', 'failed'] as const).map((k) => (
@@ -366,10 +429,30 @@ function LibrarianCard({ token }: { token: string }) {
           ))}
         </div>
       )}
-      <div className="markdown" style={{ marginTop: 14 }}><pre>{snippet}</pre></div>
-      <button style={{ marginTop: 12 }} onClick={() => navigator.clipboard?.writeText(snippet)}>
-        Copy librarian examples
-      </button>
+
+      {/* agent contract — everything a cold agent needs */}
+      <div style={{ marginTop: 16, padding: '12px 14px', border: '1px solid var(--border)', borderRadius: 10, background: 'var(--panel)' }}>
+        <div className="mono muted" style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 6 }}>
+          agent contract
+        </div>
+        <div className="mono" style={{ fontSize: 12, marginBottom: 4 }}>{o}/api/librarian/help</div>
+        <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+          {token
+            ? 'Auth: send the API token as a bearer header (the one saved on this page works).'
+            : 'Auth: no token set — the API is open; set server.auth_token to lock it down.'}
+        </div>
+        {taskTypes.length > 0 && (
+          <div className="row" style={{ flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
+            {taskTypes.map((t) => (
+              <span className="pill mono" key={t} style={{ fontSize: 10 }}>{t}</span>
+            ))}
+          </div>
+        )}
+        <div className="markdown"><pre>{curl}</pre></div>
+        <button type="button" style={{ marginTop: 10 }} onClick={() => navigator.clipboard?.writeText(curl)}>
+          Copy agent examples
+        </button>
+      </div>
     </div>
   );
 }

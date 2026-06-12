@@ -68,11 +68,15 @@ export interface UploadResult {
 export type SyncType = 'none' | 'local' | 'git' | 's3';
 export type SyncState = 'idle' | 'syncing' | 'ok' | 'error';
 export interface SyncStatus { state?: SyncState; detail?: string; last_sync_at?: number | string | null; }
+export type SyncMode = 'vault' | 'source';
 export interface WikiSyncConfig {
   path?: string;        // local
   url?: string; branch?: string;   // git
   bucket?: string; prefix?: string; // s3
-  push?: boolean;       // git + s3
+  push?: boolean;       // git + s3 (always false in source mode)
+  mode?: SyncMode;      // "source": raw files become references + agent-extracted file notes
+  include?: string[];   // source-mode glob filters
+  exclude?: string[];
 }
 export interface Wiki {
   id: string;
@@ -88,7 +92,7 @@ export interface CreateWikiBody {
   id?: string;
   name: string;
   color?: string;
-  sync?: { type: SyncType } & WikiSyncConfig;
+  sync?: { type: SyncType; mode?: SyncMode; include?: string[]; exclude?: string[] } & WikiSyncConfig;
 }
 
 export interface Bridge {
