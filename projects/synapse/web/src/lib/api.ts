@@ -40,12 +40,21 @@ export interface Note {
   source_ref?: string; content: string; neighbors: NoteNeighbor[];
 }
 
+export interface RecallSource {
+  ref_id: string;
+  original_name: string;
+  source_path?: string | null;
+  download_url: string;
+  reference_note?: string | null;  // note id of refs/{ref_id}.md
+}
 export interface RecallNode {
-  id: string; title?: string; path?: string; kind: Kind; activation: number; step: number; snippet: string;
+  id: string; title?: string; path?: string; kind: Kind | 'index'; activation: number; step: number; snippet: string;
+  sources?: RecallSource[];
 }
 export interface RecallResponse {
   query_id: string; nodes: RecallNode[]; markdown: string;
   trace: Record<string, number>[]; seeds: Record<string, number>;
+  scope?: 'local' | 'constellation';
 }
 export interface RecallDetail { id: string; text: string; outcome?: string; created_at: number; firing: { note_id: string; activation: number; step: number }[]; }
 export interface RecallHistoryItem { id: string; text: string; outcome?: string; created_at: number; }

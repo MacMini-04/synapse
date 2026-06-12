@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import ReactMarkdown from 'react-markdown';
 import { API, RecallResponse } from '../lib/api';
+import { useWiki } from '../lib/wiki';
 import SynapseGraph3D from '../components/SynapseGraph3D';
 import { GraphSkeleton, SkeletonLines } from '../components/Skeletons';
 import { timeAgo } from '../lib/time';
@@ -47,6 +49,7 @@ function IdlePanel() {
 
 export default function RecallPage() {
   const qc = useQueryClient();
+  const wiki = useWiki();
   const { data: graph } = useQuery({ queryKey: ['graph'], queryFn: () => API.graph() });
   const [query, setQuery] = useState('');
   const [res, setRes] = useState<RecallResponse | null>(null);
@@ -134,15 +137,71 @@ export default function RecallPage() {
 
       <div className="col side-col" style={{ width: 400, flexShrink: 0 }}>
         <div className="card rise" style={{ animationDelay: '0.1s' }}>
-          <h3>Fired neurons</h3>
+          <div className="row" style={{ alignItems: 'baseline', justifyContent: 'space-between' }}>
+            <h3>Fired neurons</h3>
+            {res?.scope && (
+              <span
+                className="pill"
+                title={res.scope === 'constellation'
+                  ? 'recall escalated across every cluster (bridges included)'
+                  : 'recall stayed inside the active cluster'}
+                style={{ color: res.scope === 'constellation' ? 'var(--gold)' : 'var(--teal)' }}
+              >
+                {res.scope}
+              </span>
+            )}
+          </div>
           {!res && <IdlePanel />}
-          {res?.nodes.map((n) => (
-            <div className="hit" key={n.id}>
-              <div><span className="a">{n.activation.toFixed(3)}</span> &nbsp; {n.title || n.path}</div>
-              <div className="muted mono" style={{ fontSize: 11 }}>{n.kind} · first fired step {n.step}</div>
-              <div className="muted" style={{ fontSize: 12 }}>{n.snippet}</div>
-            </div>
-          ))}
+          {res?.nodes.map((n) => {
+            const srcWiki = n.id.includes(':') ? n.id.split(':')[0] : wiki;
+            return (
+              <div className="hit" key={n.id}>
+                <div><span className="a">{n.activation.toFixed(3)}</span> &nbsp; {n.title || n.path}</div>
+                <div className="muted mono" style={{ fontSize: 11 }}>{n.kind} · first fired step {n.step}</div>
+                <div className="muted" style={{ fontSize: 12 }}>{n.snippet}</div>
+                {(n.sources?.length ?? 0) > 0 && (
+                  <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginTop: 7 }}>
+                    {n.sources!.map((s) => (
+                      <span
+                        key={s.ref_id}
+                        className="pill"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}
+                        title={s.source_path || s.original_name}
+                      >
+                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                          strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+                          style={{ flexShrink: 0, color: 'var(--muted)' }}>
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                          <path d="M14 2v6h6" />
+                        </svg>
+                        <a
+                          href={s.download_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="download the original file"
+                          style={{
+                            color: 'var(--teal)', textDecoration: 'none',
+                            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180,
+                          }}
+                        >
+                          {s.original_name}
+                        </a>
+                        {s.reference_note && (
+                          <Link
+                            to={`/note/${encodeURIComponent(s.reference_note)}?wiki=${encodeURIComponent(srcWiki)}`}
+                            title="open the reference note"
+                            style={{ color: 'var(--violet)', textDecoration: 'none', flexShrink: 0 }}
+                          >
+                            note ↗
+                          </Link>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         {res && (
           <div className="card rise" style={{ animationDelay: '0.2s' }}>
