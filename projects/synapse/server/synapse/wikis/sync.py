@@ -144,8 +144,14 @@ def sync_wiki(registry, ctx) -> dict:
         return rec.sync_status or {"state": "idle"}
     if not ctx.sync_lock.acquire(blocking=False):
         return {**(rec.sync_status or {}), "state": "syncing"}
+    events = getattr(registry, "events", None)
     try:
         registry.meta.set_sync_status(ctx.id, {**(rec.sync_status or {}), "state": "syncing"})
+        if events is not None:
+            events.emit(
+                ctx.id, "sync_started",
+                f"sync started ({rec.sync_type})", subject=rec.sync_type,
+            )
         status = pull(rec, ctx.vault_root)
         try:
             ctx.indexer.scan_vault()
@@ -164,6 +170,12 @@ def sync_wiki(registry, ctx) -> dict:
                 log.exception("sync push failed for wiki %r", ctx.id)
                 status = _err(f"push failed: {exc}")
         registry.meta.set_sync_status(ctx.id, status)
+        if events is not None:
+            line = (
+                f"sync finished: {status.get('state', 'unknown')} "
+                f"{status.get('detail', '')}"
+            ).strip()
+            events.emit(ctx.id, "sync_finished", line, subject=rec.sync_type, meta=status)
         return status
     finally:
         ctx.sync_lock.release()

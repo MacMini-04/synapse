@@ -22,6 +22,7 @@ from ..config import SynapseConfig
 from ..graph.indexer import Indexer
 from ..storage.db import connect
 from ..storage.repos import EdgeRepo, NoteRepo, QueryRepo
+from .events import EventLog
 from .meta import MetaRepo, WikiRecord, connect_meta
 
 log = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ class WikiRegistry:
         self.embed_provider = embed_provider
         self.ingestor = ingestor
         self.meta = MetaRepo(connect_meta(cfg.wikis.meta_db_path))
+        self.events = EventLog(self.meta.conn)
         self.contexts: Dict[str, WikiContext] = {}
 
     # ----------------------------------------------------------- lookup
@@ -231,6 +233,7 @@ class WikiRegistry:
         self.contexts[wid] = ctx
         if self.cfg.vault.watch:
             self.start_watchers()
+        self.events.emit(wid, "wiki_created", f"wiki '{rec.name}' created", subject=wid)
         return ctx
 
     def delete(self, wiki_id: str) -> None:
@@ -248,4 +251,5 @@ class WikiRegistry:
             except Exception:  # noqa: BLE001
                 pass
         self.meta.delete_wiki(wiki_id)
+        self.events.emit(wiki_id, "wiki_deleted", f"wiki '{wiki_id}' deleted", subject=wiki_id)
         # The wiki's data directory is intentionally left on disk for safety.

@@ -6,6 +6,10 @@ import pytest
 
 from synapse.wikis.events import EVENT_KINDS, EventLog
 from synapse.wikis.meta import MetaRepo, connect_meta
+from synapse.wikis.registry import WikiRegistry
+from synapse.wikis import sync as sync_mod
+
+from .conftest import FakeEmbeddings
 
 
 @pytest.fixture
@@ -101,3 +105,40 @@ def test_emit_never_raises(meta_conn):
     elog = EventLog(meta_conn)
     meta_conn.close()  # any emit after this would raise sqlite3.ProgrammingError
     assert elog.emit("default", "note_created", "after close") == {}
+
+
+# ------------------------------------------------------ registry + sync wiring
+@pytest.fixture
+def registry(cfg):
+    reg = WikiRegistry(cfg, FakeEmbeddings(), None)
+    reg.load()
+    yield reg
+    reg.stop_all()
+
+
+def test_registry_emits_wiki_created_and_deleted(registry):
+    registry.create(None, "Side Project")
+    assert [e["kind"] for e in registry.events.list(wiki="side-project")] == ["wiki_created"]
+    created = registry.events.list(wiki="side-project")[0]
+    assert created["subject"] == "side-project"
+    assert created["actor"] == "server"
+    assert "Side Project" in created["line"]
+
+    registry.delete("side-project")
+    kinds = [e["kind"] for e in registry.events.list(wiki="side-project")]
+    assert kinds == ["wiki_created", "wiki_deleted"]
+
+
+def test_sync_emits_started_and_finished(registry, tmp_path):
+    src = tmp_path / "shared-notes"
+    src.mkdir()
+    (src / "x.md").write_text("# X\n", encoding="utf-8")
+    ctx = registry.create(None, "Synced", sync_type="local", sync_config={"path": str(src)})
+
+    sync_mod.sync_wiki(registry, ctx)
+
+    kinds = [e["kind"] for e in registry.events.list(wiki="synced")]
+    assert kinds == ["wiki_created", "sync_started", "sync_finished"]
+    finished = registry.events.list(wiki="synced", kinds=["sync_finished"])[0]
+    assert finished["meta"]["state"] == "ok"
+    assert finished["subject"] == "local"
