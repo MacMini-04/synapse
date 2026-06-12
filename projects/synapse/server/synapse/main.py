@@ -10,8 +10,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import librarian_routes, wiki_routes
@@ -227,10 +227,29 @@ def _mount_mcp(app: FastAPI) -> None:
 
 
 def _mount_static(app: FastAPI, cfg: SynapseConfig) -> None:
-    # Original uploaded files (reference material).
+    # Original uploaded files (reference material). Recall source chips are
+    # plain <a href> downloads (no auth header), and every wiki keeps its own
+    # refs dir — so this is a route that searches all of them, not a single
+    # StaticFiles mount over the default wiki's.
     refs_dir = Path(cfg.vault.refs_dir).expanduser().resolve()
     refs_dir.mkdir(parents=True, exist_ok=True)
-    app.mount("/files", StaticFiles(directory=str(refs_dir)), name="files")
+
+    @app.get("/files/{stored:path}", include_in_schema=False)
+    def get_stored_file(stored: str):
+        bases = [refs_dir]
+        reg = getattr(app.state, "registry", None)
+        if reg is not None:
+            bases += [ctx.refs_dir for ctx in reg.contexts.values()]
+        for base in bases:
+            base = Path(base).resolve()
+            p = (base / stored).resolve()
+            try:
+                p.relative_to(base)  # reject traversal out of the refs dir
+            except ValueError:
+                continue
+            if p.is_file():
+                return FileResponse(p)
+        raise HTTPException(status_code=404, detail="file not found")
 
     # Built dashboard, if present. Use an SPA-fallback so client-side routes
     # (/graph, /recall, ...) resolve to index.html on direct load / refresh.

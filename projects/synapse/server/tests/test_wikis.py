@@ -601,3 +601,22 @@ def test_task_completed_event_carries_note_ids(client):
         e["subject"] == t["id"] and (e.get("meta") or {}).get("note_ids") == [note["id"]]
         for e in events
     )
+
+
+def test_files_route_serves_every_wikis_refs(client):
+    """/files/{stored} must serve originals from ANY wiki's refs dir — recall
+    source chips are plain <a href> downloads, and non-default wikis keep
+    their originals under {wikis.root}/{id}/refs."""
+    client.post("/api/wikis", headers=AUTH, json={"name": "Attic"})
+    reg = client.app.state.registry
+    attic = reg.get("attic")
+    stored = "feedbeef1234__doc.txt"
+    (attic.refs_dir / stored).write_text("original from attic", encoding="utf-8")
+
+    r = client.get(f"/files/{stored}")
+    assert r.status_code == 200, r.text
+    assert r.text == "original from attic"
+
+    # traversal out of a refs dir is rejected, not served (encoded form —
+    # a plain ../ is normalized away by clients before it reaches the route)
+    assert client.get("/files/%2e%2e/config.yaml").status_code in (404, 403)
