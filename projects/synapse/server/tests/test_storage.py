@@ -2,12 +2,12 @@ from synapse.storage.repos import Edge, Note, Query, note_id_for
 
 
 def test_migrate_creates_tables(conn):
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     tables = {
         r["name"]
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
     }
-    for t in ("notes", "edges", "queries", "firings", "note_vec"):
+    for t in ("notes", "edges", "queries", "firings", "note_vec", "source_files"):
         assert t in tables
 
 

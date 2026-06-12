@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # The vec0 virtual table is created separately; its column type depends on the
 # configured embedding dimension.
@@ -91,6 +91,17 @@ CREATE TABLE IF NOT EXISTS query_projections (
   avg_rank REAL
 );
 
+-- Source-mode sync ledger: one row per raw file in the wiki's sync source.
+CREATE TABLE IF NOT EXISTS source_files (
+  path TEXT PRIMARY KEY,
+  content_hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  ref_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',  -- active|deleted_upstream|skipped|failed
+  extracted_hash TEXT,
+  last_seen REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
 CREATE INDEX IF NOT EXISTS idx_notes_kind ON notes(kind);
@@ -156,6 +167,17 @@ def migrate(conn: sqlite3.Connection, dimension: int = 384) -> int:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_wiring_run ON auto_wiring_log(run_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_query_proj_hash ON query_projections(query_hash)")
         current = 3
+
+    # v3 -> v4: source_files ledger for source-mode sync
+    if current < 4:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS source_files ("
+            "path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, "
+            "size INTEGER NOT NULL, ref_id TEXT NOT NULL, "
+            "state TEXT NOT NULL DEFAULT 'active', extracted_hash TEXT, "
+            "last_seen REAL NOT NULL)"
+        )
+        current = 4
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()

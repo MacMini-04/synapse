@@ -21,7 +21,7 @@ from ..activation.recall import RecallEngine
 from ..config import SynapseConfig
 from ..graph.indexer import Indexer
 from ..storage.db import connect
-from ..storage.repos import EdgeRepo, NoteRepo, QueryRepo
+from ..storage.repos import EdgeRepo, NoteRepo, QueryRepo, SourceFileRepo
 from .events import EventLog
 from .meta import MetaRepo, WikiRecord, connect_meta
 
@@ -55,7 +55,10 @@ class WikiContext:
 def _build_repos(conn):
     from types import SimpleNamespace
 
-    return SimpleNamespace(notes=NoteRepo(conn), edges=EdgeRepo(conn), queries=QueryRepo(conn))
+    return SimpleNamespace(
+        notes=NoteRepo(conn), edges=EdgeRepo(conn), queries=QueryRepo(conn),
+        sources=SourceFileRepo(conn),
+    )
 
 
 class WikiRegistry:

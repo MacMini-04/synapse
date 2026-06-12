@@ -236,3 +236,89 @@ class QueryRepo:
             (query_id,),
         ).fetchall()
         return [(r["note_id"], r["activation"], r["step"]) for r in rows]
+
+
+# ------------------------------------------------------------------ source-mode sync
+@dataclass
+class SourceFile:
+    """One raw file tracked by source-mode sync (see wikis/sources.py)."""
+
+    path: str  # source-relative posix path
+    content_hash: str  # sha256 of bytes ("" when skipped unread, e.g. over size cap)
+    size: int
+    ref_id: str  # deterministic — wikis/sources.ref_id_for(wiki_id, path)
+    state: str = "active"  # active | deleted_upstream | skipped | failed
+    extracted_hash: Optional[str] = None  # content_hash the current file note reflects
+    last_seen: float = field(default_factory=time.time)
+
+
+class SourceFileRepo:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    @staticmethod
+    def _row(row: sqlite3.Row) -> SourceFile:
+        return SourceFile(
+            path=row["path"],
+            content_hash=row["content_hash"],
+            size=row["size"],
+            ref_id=row["ref_id"],
+            state=row["state"],
+            extracted_hash=row["extracted_hash"],
+            last_seen=row["last_seen"],
+        )
+
+    def upsert(self, sf: SourceFile) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO source_files (path, content_hash, size, ref_id, state,
+                                      extracted_hash, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+              content_hash=excluded.content_hash,
+              size=excluded.size,
+              ref_id=excluded.ref_id,
+              state=excluded.state,
+              extracted_hash=excluded.extracted_hash,
+              last_seen=excluded.last_seen
+            """,
+            (sf.path, sf.content_hash, sf.size, sf.ref_id, sf.state,
+             sf.extracted_hash, sf.last_seen),
+        )
+        self.conn.commit()
+
+    def get(self, path: str) -> Optional[SourceFile]:
+        row = self.conn.execute(
+            "SELECT * FROM source_files WHERE path=?", (path,)
+        ).fetchone()
+        return self._row(row) if row else None
+
+    def list(self, state: Optional[str] = None, limit: int = 500) -> List[SourceFile]:
+        if state:
+            rows = self.conn.execute(
+                "SELECT * FROM source_files WHERE state=? ORDER BY last_seen DESC LIMIT ?",
+                (state, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM source_files ORDER BY last_seen DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._row(r) for r in rows]
+
+    def set_state(self, path: str, state: str) -> None:
+        self.conn.execute(
+            "UPDATE source_files SET state=? WHERE path=?", (state, path)
+        )
+        self.conn.commit()
+
+    def set_extracted_hash(self, path: str, h: Optional[str]) -> None:
+        self.conn.execute(
+            "UPDATE source_files SET extracted_hash=? WHERE path=?", (h, path)
+        )
+        self.conn.commit()
+
+    def touch(self, path: str, t: float) -> None:
+        self.conn.execute(
+            "UPDATE source_files SET last_seen=? WHERE path=?", (t, path)
+        )
+        self.conn.commit()
