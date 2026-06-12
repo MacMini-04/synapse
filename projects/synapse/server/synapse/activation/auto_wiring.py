@@ -33,11 +33,16 @@ def _unpack_f32(blob: bytes, dim: int) -> np.ndarray:
     return arr.astype(np.float32, copy=True)[:dim]
 
 
+_REPLAY_WINDOW_SECONDS = 86400 * 7  # "recent" successes = the last week
+_REPLAY_MAX_QUERIES = 20            # newest successes replayed per pass
+
+
 @dataclass
 class WiringSummary:
     wired: int = 0
     strengthened: int = 0
     pruned: int = 0
+    replayed: int = 0
     errors: List[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -45,6 +50,7 @@ class WiringSummary:
             "wired": self.wired,
             "strengthened": self.strengthened,
             "pruned": self.pruned,
+            "replayed": self.replayed,
             "errors": self.errors,
         }
 
@@ -187,6 +193,13 @@ class AutoWiringDaemon:
                     )
                     summary.strengthened += 1
 
+        # 3b. Consolidation/replay: re-fire recent successful recalls (§5.6)
+        if self.cfg.auto_wiring.replay_enabled:
+            try:
+                self._replay_recent_successes(summary)
+            except Exception as exc:  # noqa: BLE001
+                summary.errors.append(f"replay failed: {exc}")
+
         # 4. Weak edge pruning: learned edges below min_weight that are old
         # (not fired in any recent recall — checked via queries.created_at)
         cutoff = time.time() - self.prune_age_hours * 3600
@@ -220,6 +233,95 @@ class AutoWiringDaemon:
 
         conn.commit()
         return summary
+
+    # ------------------------------------------------------------- replay
+    def _replay_engine(self, hebbian_lr: float):
+        """Fresh GraphEngine over this wiki's graph (same construction as
+        RecallEngine._get_or_build_engine), at the replay learning rate."""
+        from ..graph.graph import build_graph
+        from .engine_v2 import GraphEngine
+        from .recall import _Edge
+
+        notes = self.repos.notes.list()
+        if not notes:
+            return None
+        g = build_graph(self.repos, use_cache=True)
+        edges = []
+        for src, dst, data in g.edges(data=True):
+            types = data.get("types", {})
+            for etype, ew in types.items():
+                edges.append(_Edge(src, dst, ew, etype))
+            if not types:
+                edges.append(_Edge(src, dst, float(data.get("weight", 1.0)), "link"))
+        act_cfg = self.cfg.activation
+        inh = self.cfg.recall.inhibition
+        return GraphEngine(
+            edges=edges,
+            notes=notes,
+            conn=self.repos.notes.conn,
+            dim=self.cfg.embeddings.dimension,
+            num_heads=getattr(act_cfg, "num_heads", 4),
+            refractory_steps=getattr(act_cfg, "refractory_steps", 2),
+            base_decay=act_cfg.decay,
+            base_leak=act_cfg.leak,
+            hebbian_lr=hebbian_lr,
+            weight_decay=getattr(self.cfg.learning, "weight_decay", 0.005),
+            min_weight=self.cfg.learning.min_edge_weight,
+            max_weight=self.cfg.learning.max_edge_weight,
+            degree_threshold_factor=getattr(act_cfg, "degree_threshold_factor", 0.12),
+            recency_threshold_factor=getattr(act_cfg, "recency_threshold_factor", 0.25),
+            inhibition_enabled=inh.enabled,
+            inhibition_top_fraction=inh.top_fraction,
+            inhibition_min_winners=inh.min_winners,
+            inhibition_strength=inh.strength,
+        )
+
+    def _replay_recent_successes(self, summary: WiringSummary) -> None:
+        """Consolidation/replay (spec §5.6): re-fire the pathways of recent
+        ``success`` recalls and re-apply their Hebbian co-firing updates at
+        ``hebbian_lr * replay_lr_factor``. The graph reorganizes offline;
+        unused edges keep decaying via the existing pruning pass."""
+        lr = float(self.cfg.learning.hebbian_lr) * float(self.cfg.auto_wiring.replay_lr_factor)
+        if lr <= 0.0:
+            return
+        conn = self.repos.notes.conn
+        rows = conn.execute(
+            "SELECT id FROM queries WHERE outcome = 'success' AND created_at > ? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (time.time() - _REPLAY_WINDOW_SECONDS, _REPLAY_MAX_QUERIES),
+        ).fetchall()
+        if not rows:
+            return
+        engine = self._replay_engine(lr)
+        if engine is None:
+            return
+        w_min = float(self.cfg.learning.min_edge_weight)
+        w_max = float(self.cfg.learning.max_edge_weight)
+        steps = getattr(self.cfg.activation, "steps", 5)
+        for qrow in rows:
+            firing = self.repos.queries.firing(qrow["id"])
+            seeds = {nid: float(act) for nid, act, _step in firing if act > 0}
+            if len(seeds) < 2:
+                continue
+            total = sum(seeds.values())
+            seeds = {nid: val / total for nid, val in seeds.items()}
+            result = engine.run(seeds, steps=steps, query_vec=None, enable_hebbian=True)
+            for src, dst, delta in result.hebbian_updates:
+                row = conn.execute(
+                    "SELECT weight FROM edges WHERE src=? AND dst=? AND edge_type='learned'",
+                    (src, dst),
+                ).fetchone()
+                old = float(row["weight"]) if row else 0.0
+                # float(): deltas are np.float32 — sqlite3 would bind them as
+                # BLOBs and silently corrupt the weight column.
+                new_w = float(max(w_min, min(w_max, old + float(delta))))
+                conn.execute(
+                    "INSERT INTO edges (src, dst, edge_type, weight) VALUES (?, ?, 'learned', ?) "
+                    "ON CONFLICT(src, dst, edge_type) DO UPDATE SET weight=excluded.weight",
+                    (src, dst, new_w),
+                )
+                summary.replayed += 1
+        conn.commit()
 
     def _load_embeddings(self, note_ids: list[str]) -> dict[str, np.ndarray]:
         from ..graph.indexer import _unpack_vec
