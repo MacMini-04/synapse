@@ -73,20 +73,28 @@ def enqueue_task(request: Request, body: TaskCreateRequest) -> dict:
 
 @router.get("/activity")
 def activity(request: Request) -> dict:
-    """Live librarian work: per-wiki worker states + claimed/recent tasks."""
+    """Live librarian work: active agents (derived from claims) + claimed/recent tasks."""
     from ..wikis.librarian import task_note_ids
 
     q = getattr(request.app.state, "librarian", None)
     if q is None:
-        return {"workers": [], "active": [], "recent": []}
-    mgr = getattr(request.app.state, "librarian_manager", None)
+        return {"agents": [], "active": [], "recent": []}
+    active_tasks = q.active()
+    agents = [
+        {
+            "agent": t["claimed_by"], "wiki_id": t["wiki_id"],
+            "task_type": t["task_type"], "task_id": t["id"],
+            "claimed_at": t["claimed_at"],
+        }
+        for t in active_tasks
+    ]
     active = [
         {
             "task_id": t["id"], "wiki_id": t["wiki_id"], "task_type": t["task_type"],
             "agent": t["claimed_by"], "note_ids": task_note_ids(t),
             "claimed_at": t["claimed_at"],
         }
-        for t in q.active()
+        for t in active_tasks
     ]
     recent = [
         {
@@ -96,7 +104,7 @@ def activity(request: Request) -> dict:
         }
         for t in q.recent()
     ]
-    return {"workers": mgr.snapshot() if mgr else [], "active": active, "recent": recent}
+    return {"agents": agents, "active": active, "recent": recent}
 
 
 @router.get("/queue")

@@ -149,20 +149,6 @@ def _make_lifespan(cfg: SynapseConfig):
             log.exception("wiki sync thread start failed")
         app.state.sync_state = sync_state
 
-        # Built-in librarian workers: one thread per wiki cluster.
-        librarian_manager = None
-        try:
-            if deps.librarian is not None and getattr(cfg.librarian, "workers_enabled", False):
-                from .wikis.worker import LibrarianWorkerManager, build_brain
-
-                librarian_manager = LibrarianWorkerManager(
-                    deps.registry, deps.librarian, cfg, brain=build_brain(cfg)
-                )
-                librarian_manager.start()
-        except Exception:  # noqa: BLE001
-            log.exception("librarian workers start failed")
-        app.state.librarian_manager = librarian_manager
-
         # Build the MCP streamable-HTTP app and start its session manager.
         mcp_cm = None
         try:
@@ -199,8 +185,6 @@ def _make_lifespan(cfg: SynapseConfig):
                 wiring_state["running"] = False
             if sync_state is not None:
                 sync_state["running"] = False
-            if librarian_manager is not None:
-                librarian_manager.stop()
             if mcp_cm is not None:
                 try:
                     await mcp_cm.__aexit__(None, None, None)

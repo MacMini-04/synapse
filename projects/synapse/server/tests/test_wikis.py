@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 import synapse.main as main
 from synapse.ingest.ingestor import Ingestor
+from synapse.wikis.librarian import LibrarianQueue, task_note_ids
+from synapse.wikis.meta import connect_meta
 
 from .conftest import FakeAnthropic, FakeEmbeddings
 
@@ -264,3 +266,84 @@ def test_s3_sync_requires_bucket(client):
     assert r.status_code == 201
     assert r.json()["sync_status"]["state"] == "error"
     assert "bucket" in r.json()["sync_status"]["detail"]
+
+
+# ------------------------------------------------- librarian: HTTP-only
+@pytest.fixture
+def queue(cfg):
+    conn = connect_meta(cfg.wikis.meta_db_path)
+    yield LibrarianQueue(conn, cfg.librarian.claim_timeout_seconds)
+    conn.close()
+
+
+def test_worker_module_removed():
+    """The built-in worker is gone for good — HTTP agents only (spec §5.2)."""
+    with pytest.raises(ModuleNotFoundError):
+        import synapse.wikis.worker  # noqa: F401
+
+
+def test_task_note_ids():
+    assert task_note_ids({"payload": {"note_id": "a"}}) == ["a"]
+    assert task_note_ids({"payload": {"note_ids": ["a", "b"], "note_id": "a"}}) == ["a", "b"]
+    assert task_note_ids({"payload": {}}) == []
+    assert task_note_ids({}) == []
+
+
+def test_queue_active_and_recent(queue):
+    t = queue.enqueue("default", "tag", {"note_id": "n1"})
+    assert queue.active() == [] and queue.recent() == []
+    claimed = queue.claim_next(wiki_id="default", agent="x")
+    assert [a["id"] for a in queue.active()] == [claimed["id"]]
+    queue.complete(claimed["id"], result={})
+    assert queue.active() == []
+    assert [r["id"] for r in queue.recent()] == [t["id"]]
+    assert queue.recent(window_seconds=-1.0) == []
+
+
+def test_activity_agents_derived_from_claims(client):
+    note = client.post(
+        "/api/notes", headers=AUTH, json={"path": "act.md", "content": "# Act\n\nbody"}
+    ).json()
+    client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "tag", "payload": {"note_id": note["id"], "path": "act.md"}},
+    )
+    a = client.get("/api/librarian/activity", headers=AUTH).json()
+    assert a["agents"] == [] and "workers" not in a
+
+    claimed = client.get("/api/librarian/tasks?agent=ext", headers=AUTH).json()["task"]
+    a = client.get("/api/librarian/activity", headers=AUTH).json()
+    assert a["agents"] == [
+        {
+            "agent": "ext",
+            "wiki_id": "default",
+            "task_type": "tag",
+            "task_id": claimed["id"],
+            "claimed_at": claimed["claimed_at"],
+        }
+    ]
+    assert [t["task_id"] for t in a["active"]] == [claimed["id"]]
+
+    client.post(
+        f"/api/librarian/complete/{claimed['id']}", headers=AUTH,
+        json={"result": {"tags": ["seen"]}},
+    )
+    a = client.get("/api/librarian/activity", headers=AUTH).json()
+    assert a["agents"] == []
+    assert [t["task_id"] for t in a["recent"]] == [claimed["id"]]
+
+
+def test_activity_when_librarian_disabled(cfg, monkeypatch):
+    cfg.librarian.enabled = False
+    monkeypatch.setattr(main, "get_provider", lambda _c: FakeEmbeddings())
+    monkeypatch.setattr(main, "_build_ingestor", lambda _c: None)
+    with TestClient(main.create_app(cfg)) as c:
+        a = c.get("/api/librarian/activity", headers=AUTH).json()
+        assert a == {"agents": [], "active": [], "recent": []}
+
+
+def test_unknown_api_path_is_404_not_spa_fallback(client):
+    """The SPA fallback must never answer /api/* — it poisons browser caches."""
+    r = client.get("/api/definitely-not-an-endpoint", headers=AUTH)
+    assert r.status_code == 404
+    assert "text/html" not in (r.headers.get("content-type") or "")
