@@ -30,6 +30,9 @@ IMAGE_MEDIA = {
 }
 _MAX_TEXT_CHARS = 200_000
 
+# Extensions extract() can turn into meaningful content blocks.
+EXTRACTABLE_EXTS = TEXT_EXTS | IMAGE_EXTS | {".pdf", ".docx", ".pptx", ".xlsx"}
+
 
 @dataclass
 class Extracted:
@@ -162,3 +165,17 @@ def _looks_textual(path: Path) -> bool:
     if b"\x00" in chunk:
         return False
     return True
+
+
+def has_extractor(path: str | Path) -> bool:
+    """True when extract() can produce meaningful content for this file.
+
+    Known text/code/PDF/image/office extensions always qualify; anything else
+    qualifies only if the bytes look like text (no NUL byte in the first 2 KB
+    — same sniff extract() uses for extensionless files).
+    """
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext in EXTRACTABLE_EXTS:
+        return True
+    return _looks_textual(p)
