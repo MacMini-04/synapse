@@ -52,6 +52,20 @@ CREATE TABLE IF NOT EXISTS librarian_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_librarian_poll
   ON librarian_queue (status, wiki_id, created_at);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  wiki_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT 'server',
+  subject TEXT,
+  line TEXT NOT NULL,
+  meta TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_cursor ON events (id, wiki_id, kind);
+
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -199,3 +213,16 @@ class MetaRepo:
         cur = self.conn.execute("DELETE FROM bridges WHERE id=?", (bridge_id,))
         self.conn.commit()
         return cur.rowcount > 0
+
+    # ---------------------------------------------------------------- kv
+    def get_kv(self, key: str) -> Optional[str]:
+        row = self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
