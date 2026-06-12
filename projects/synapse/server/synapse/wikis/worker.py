@@ -367,8 +367,8 @@ class LibrarianWorkerManager:
         ).start()
 
     def _loop(self, worker: LibrarianWorker) -> None:
-        poll = max(0.05, self.cfg.librarian.worker_poll_seconds)
-        cooldown = max(0.0, self.cfg.librarian.worker_cooldown_seconds)
+        poll = max(0.05, getattr(self.cfg.librarian, "worker_poll_seconds", 4.0))
+        cooldown = max(0.0, getattr(self.cfg.librarian, "worker_cooldown_seconds", 2.0))
         while not self._stop.is_set() and self.workers.get(worker.ctx.id) is worker:
             try:
                 worked = worker.run_once()

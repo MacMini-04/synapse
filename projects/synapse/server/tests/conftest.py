@@ -147,7 +147,4 @@ def cfg(vault, tmp_path) -> SynapseConfig:
     c.wikis.root = str(tmp_path / "wikis")
     c.wikis.sync_interval_seconds = 999999  # no background sync churn in tests
     c.activation.threshold = 0.05  # easier firing for the tiny test graphs
-    c.librarian.workers_enabled = False  # API tests don't want background threads
-    c.librarian.worker_poll_seconds = 0.05
-    c.librarian.worker_cooldown_seconds = 0.0
     return c

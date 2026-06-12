@@ -47,3 +47,24 @@ wikis:
 librarian:
   enabled: true
   claim_timeout_seconds: 600
+  master:
+    digest_interval_days: 7
+    bridge_curate_min_new_notes: 25
+    bridge_curate_max_interval_hours: 24
+
+auto_wiring:
+  replay_enabled: true
+  replay_lr_factor: 0.25
+
+events:
+  max_rows: 20000
+
+recall:
+  inhibition:
+    enabled: true
+    top_fraction: 0.2
+    min_winners: 3
+    strength: 0.5
+  escalation:
+    min_confidence: 0.3
+    min_results: 3

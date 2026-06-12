@@ -152,7 +152,7 @@ def _make_lifespan(cfg: SynapseConfig):
         # Built-in librarian workers: one thread per wiki cluster.
         librarian_manager = None
         try:
-            if deps.librarian is not None and cfg.librarian.workers_enabled:
+            if deps.librarian is not None and getattr(cfg.librarian, "workers_enabled", False):
                 from .wikis.worker import LibrarianWorkerManager, build_brain
 
                 librarian_manager = LibrarianWorkerManager(

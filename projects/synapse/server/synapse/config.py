@@ -78,6 +78,10 @@ class AutoWiringConfig(BaseModel):
     cooccurrence_threshold: int = 2
     prune_age_hours: float = 336.0
     strengthen_success_boost: float = 0.1
+    # Consolidation/replay: re-fire recent successful recall pathways and apply
+    # Hebbian updates at hebbian_lr * replay_lr_factor.
+    replay_enabled: bool = True
+    replay_lr_factor: float = 0.25
 
 
 class EdgesConfig(BaseModel):
@@ -98,15 +102,42 @@ class WikisConfig(BaseModel):
     sync_interval_seconds: int = 300
 
 
+class EventsConfig(BaseModel):
+    # Event feed retention: pruned to this many rows, oldest first.
+    max_rows: int = 20000
+
+
+class MasterLibrarianConfig(BaseModel):
+    # Cadence for server-enqueued master-wiki jobs (digest / bridge / curate).
+    digest_interval_days: int = 7
+    bridge_curate_min_new_notes: int = 25
+    bridge_curate_max_interval_hours: int = 24
+
+
 class LibrarianConfig(BaseModel):
     enabled: bool = True
     # Claimed tasks older than this are handed out again on the next poll.
     claim_timeout_seconds: int = 600
-    # Built-in worker threads (one librarian per wiki) drain the queue.
-    workers_enabled: bool = True
-    # Idle poll cadence and the pause between completed tasks.
-    worker_poll_seconds: float = 4.0
-    worker_cooldown_seconds: float = 2.0
+    master: MasterLibrarianConfig = Field(default_factory=MasterLibrarianConfig)
+
+
+class InhibitionConfig(BaseModel):
+    # Lateral inhibition: each step's top firers suppress the non-winners.
+    enabled: bool = True
+    top_fraction: float = 0.2
+    min_winners: int = 3
+    strength: float = 0.5
+
+
+class EscalationConfig(BaseModel):
+    # Local-first recall escalates to the constellation when results are weak.
+    min_confidence: float = 0.3
+    min_results: int = 3
+
+
+class RecallConfig(BaseModel):
+    inhibition: InhibitionConfig = Field(default_factory=InhibitionConfig)
+    escalation: EscalationConfig = Field(default_factory=EscalationConfig)
 
 
 class SynapseConfig(BaseModel):
@@ -121,6 +152,8 @@ class SynapseConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     wikis: WikisConfig = Field(default_factory=WikisConfig)
     librarian: LibrarianConfig = Field(default_factory=LibrarianConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
+    recall: RecallConfig = Field(default_factory=RecallConfig)
 
 
 def _resolve_path(explicit: Optional[str | os.PathLike]) -> Optional[Path]:

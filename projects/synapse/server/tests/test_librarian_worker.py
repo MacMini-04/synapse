@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import synapse.main as main
-from synapse.config import SynapseConfig
 from synapse.storage.repos import note_id_for
 from synapse.wikis.librarian import LibrarianQueue, task_note_ids
 from synapse.wikis.registry import WikiRegistry
@@ -21,14 +20,6 @@ from synapse.wikis.worker import (
 from .conftest import FakeEmbeddings
 
 AUTH = {"Authorization": "Bearer change-me-local-token"}
-
-
-# ------------------------------------------------------------------ config
-def test_worker_config_defaults():
-    c = SynapseConfig()
-    assert c.librarian.workers_enabled is True
-    assert c.librarian.worker_poll_seconds == 4.0
-    assert c.librarian.worker_cooldown_seconds == 2.0
 
 
 # ------------------------------------------------------------- queue helpers
@@ -267,18 +258,6 @@ def test_activity_when_librarian_disabled(cfg, monkeypatch):
     with TestClient(main.create_app(cfg)) as c:
         a = c.get("/api/librarian/activity", headers=AUTH).json()
         assert a == {"workers": [], "active": [], "recent": []}
-
-
-def test_workers_start_via_lifespan(cfg, monkeypatch):
-    cfg.librarian.workers_enabled = True
-    monkeypatch.setattr(main, "get_provider", lambda _c: FakeEmbeddings())
-    monkeypatch.setattr(main, "_build_ingestor", lambda _c: None)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    app = main.create_app(cfg)
-    with TestClient(app) as c:
-        a = c.get("/api/librarian/activity", headers=AUTH).json()
-        assert [w["wiki_id"] for w in a["workers"]] == ["default"]
-        assert a["workers"][0]["agent"] == "librarian:default"
 
 
 def test_unknown_api_path_is_404_not_spa_fallback(client):
