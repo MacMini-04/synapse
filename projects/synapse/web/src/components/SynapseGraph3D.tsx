@@ -32,12 +32,24 @@ function fibonacciSphere(nodes: GraphNode[], R = 22) {
 export interface ClusterPlacement { id: string; center: THREE.Vector3; radius: number; count: number }
 export interface GraphLayout { pos: Record<string, THREE.Vector3>; clusters: ClusterPlacement[]; sceneRadius: number }
 
+/** Per-wiki metadata for nameplates + the pinned index-orb card. */
+export interface ClusterMetaEntry {
+  name: string;
+  color: string;
+  status?: string;
+  notes?: number;
+  synapses?: number;
+  sync?: string;  // e.g. "git · ok", "none"
+}
+
 // Constellation mode: every wiki gets its own fibonacci sphere on a ring.
+// The master cluster never takes a ring slot — it IS the center.
 function buildLayout(data: GraphData, clustered: boolean): GraphLayout {
   if (!clustered) {
     const pos = fibonacciSphere(data.nodes, 22);
-    if (data.nodes.some((n) => n.id === '__index__')) {
-      pos['__index__'] = new THREE.Vector3(0, 0, 0);
+    // the cluster's real index note (and the legacy synthetic anchor) sit at the center
+    for (const n of data.nodes) {
+      if (n.kind === 'index' || n.id === '__index__') pos[n.id] = new THREE.Vector3(0, 0, 0);
     }
     return { pos, clusters: [], sceneRadius: 22 };
   }
@@ -48,6 +60,8 @@ function buildLayout(data: GraphData, clustered: boolean): GraphLayout {
     if (arr) arr.push(n);
     else groups.set(gid, [n]);
   }
+  const master = groups.get('master');
+  groups.delete('master');
   const K = groups.size;
   const radii = new Map<string, number>();
   let maxR = 0;
@@ -69,13 +83,28 @@ function buildLayout(data: GraphData, clustered: boolean): GraphLayout {
     );
     const sub = fibonacciSphere(ns, radii.get(gid)!);
     for (const n of ns) pos[n.id] = sub[n.id].add(center);
+    // the cluster's index note anchors its center
+    for (const n of ns) {
+      if (n.kind === 'index') pos[n.id] = center.clone();
+    }
     clusters.push({ id: gid, center, radius: radii.get(gid)!, count: ns.length });
     gi += 1;
   });
-  if (data.nodes.some((n) => n.id === '__index__')) {
-    pos['__index__'] = new THREE.Vector3(0, 0, 0);
+  let masterR = 0;
+  if (master && master.length > 0) {
+    masterR = Math.min(10, 3 + Math.sqrt(master.length) * 1.4);
+    const sub = fibonacciSphere(master, masterR);
+    for (const n of master) pos[n.id] = sub[n.id];
+    // the master index sits exactly at the origin — the constellation center
+    for (const n of master) {
+      if (n.kind === 'index') pos[n.id] = new THREE.Vector3(0, 0, 0);
+    }
+    clusters.push({ id: 'master', center: new THREE.Vector3(0, 0, 0), radius: masterR, count: master.length });
   }
-  return { pos, clusters, sceneRadius: ringR + maxR };
+  if (data.nodes.some((n) => n.id === '__index__')) {
+    pos['__index__'] = new THREE.Vector3(0, 0, 0); // legacy synthetic anchor
+  }
+  return { pos, clusters, sceneRadius: Math.max(ringR + maxR, masterR) };
 }
 
 /* ------------------------------------------------------------------ colors */
@@ -227,6 +256,7 @@ function GraphScene({
   onSelect,
   wikiColors,
   clusterMeta,
+  currentWiki,
   librarianFocus,
   librarianRecent,
 }: {
@@ -235,7 +265,8 @@ function GraphScene({
   activations?: Record<string, number>;
   onSelect?: (id: string) => void;
   wikiColors?: Record<string, string>;
-  clusterMeta?: Record<string, { name: string; color: string; status?: string }>;
+  clusterMeta?: Record<string, ClusterMetaEntry>;
+  currentWiki?: string;
   librarianFocus?: Record<string, number>;
   librarianRecent?: Record<string, number>;
 }) {
@@ -256,6 +287,7 @@ function GraphScene({
   const mouse = useMemo(() => new THREE.Vector2(), []);
 
   const pos = layout.pos;
+  const clusteredMode = layout.clusters.length > 0;
 
   const validEdges = useMemo(() => {
     const nodeIds = new Set(data.nodes.map((n) => n.id));
@@ -516,7 +548,12 @@ function GraphScene({
       const a = act[i];
       const isFired = firing && a > 0;
       const isHi = hovered === n.id || pinned === n.id;
-      const baseS = isIndex ? 2.5 : 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
+      // index orbs: master dominates the origin; cluster indexes anchor their centers;
+      // the single-cluster view keeps the original 2.5 orb.
+      const isMasterIndex = isIndex && (n.wiki === 'master' || n.id === '__index__');
+      const baseS = isIndex
+        ? (clusteredMode ? (isMasterIndex ? 3.2 : 1.5) : 2.5)
+        : 0.14 + Math.min(0.18, Math.log2(2 + n.degree) * 0.06);
 
       /* ---------- idle micro-pulse envelope ---------- */
       let p = 0;
@@ -817,7 +854,11 @@ function GraphScene({
 
       {/* pinned tooltip — glass card, gold glint */}
       {pinnedNode && pos[pinnedNode.id] && (
-        <Html position={pos[pinnedNode.id]} style={{ pointerEvents: 'none' }} zIndexRange={[40, 10]}>
+        <Html
+          position={pos[pinnedNode.id]}
+          style={{ pointerEvents: 'none' }}
+          zIndexRange={pinnedNode.kind === 'index' ? [50, 15] : [40, 10]}
+        >
           <div style={{ transform: 'translate(16px, -50%)' }}>
             <div style={cardStyle}>
               <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
@@ -832,28 +873,41 @@ function GraphScene({
                 </button>
               </div>
               {pinnedNode.kind === 'index' ? (
-                <>
-                  <div style={cardMetaStyle}>
-                    {refsInGraph.length} file{refsInGraph.length === 1 ? '' : 's'} in cluster
-                  </div>
-                  <div style={{ marginTop: 8, maxHeight: 160, overflowY: 'auto' }}>
-                    {refsInGraph.map((r) => (
-                      <div
-                        key={r.id}
-                        style={{
-                          padding: '3px 0',
-                          fontSize: 12,
-                          color: '#c9d0d8',
-                          cursor: 'pointer',
-                          borderBottom: '1px solid rgba(255,255,255,0.06)',
-                        }}
-                        onClick={() => onSelect?.(r.id)}
-                      >
-                        {r.label || r.id}
+                (() => {
+                  const wm = clusterMeta?.[pinnedNode.wiki || currentWiki || ''];
+                  const clusterRefs = refsInGraph.filter((r) => !pinnedNode.wiki || r.wiki === pinnedNode.wiki);
+                  return (
+                    <>
+                      <div style={cardMetaStyle}>
+                        {wm
+                          ? `${wm.notes ?? 0} neurons · ${wm.synapses ?? 0} synapses · sync ${wm.sync || 'none'}`
+                          : `${clusterRefs.length} file${clusterRefs.length === 1 ? '' : 's'} in cluster`}
                       </div>
-                    ))}
-                  </div>
-                </>
+                      <div style={{ marginTop: 8, maxHeight: 160, overflowY: 'auto' }}>
+                        {clusterRefs.map((r) => (
+                          <div
+                            key={r.id}
+                            style={{
+                              padding: '3px 0',
+                              fontSize: 12,
+                              color: '#c9d0d8',
+                              cursor: 'pointer',
+                              borderBottom: '1px solid rgba(255,255,255,0.06)',
+                            }}
+                            onClick={() => onSelect?.(r.id)}
+                          >
+                            {r.label || r.id}
+                          </div>
+                        ))}
+                      </div>
+                      {onSelect && pinnedNode.id !== '__index__' && (
+                        <button style={cardOpenStyle} onClick={() => onSelect(pinnedNode.id)}>
+                          open index ↗
+                        </button>
+                      )}
+                    </>
+                  );
+                })()
               ) : (
                 <>
                   <div style={cardMetaStyle}>
@@ -961,6 +1015,7 @@ export default function SynapseGraph3D({
   clustered = false,
   wikiColors,
   clusterMeta,
+  currentWiki,
   librarianFocus,
   librarianRecent,
 }: {
@@ -969,7 +1024,8 @@ export default function SynapseGraph3D({
   onSelect?: (id: string) => void;
   clustered?: boolean;
   wikiColors?: Record<string, string>;
-  clusterMeta?: Record<string, { name: string; color: string; status?: string }>;
+  clusterMeta?: Record<string, ClusterMetaEntry>;
+  currentWiki?: string;
   librarianFocus?: Record<string, number>;
   librarianRecent?: Record<string, number>;
 }) {
@@ -1000,6 +1056,7 @@ export default function SynapseGraph3D({
             onSelect={onSelect}
             wikiColors={wikiColors}
             clusterMeta={clusterMeta}
+            currentWiki={currentWiki}
             librarianFocus={librarianFocus}
             librarianRecent={librarianRecent}
           />

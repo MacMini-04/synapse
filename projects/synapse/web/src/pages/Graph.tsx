@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { API, type LibrarianActivity, type SynapseEvent } from '../lib/api';
 import { useWiki } from '../lib/wiki';
-import SynapseGraph3D from '../components/SynapseGraph3D';
+import SynapseGraph3D, { type ClusterMetaEntry } from '../components/SynapseGraph3D';
 import ActivityPanel from '../components/ActivityPanel';
 import { GraphSkeleton } from '../components/Skeletons';
 
@@ -145,17 +145,27 @@ export default function GraphPage() {
   }, [wikis]);
 
   const clusterMeta = useMemo(() => {
-    const m: Record<string, { name: string; color: string; status?: string }> = {};
-    wikis?.forEach((w) => { m[w.id] = { name: w.name, color: w.color, status: statusByWiki[w.id] }; });
+    const m: Record<string, ClusterMetaEntry> = {};
+    wikis?.forEach((w) => {
+      m[w.id] = {
+        name: w.name,
+        color: w.color,
+        status: statusByWiki[w.id],
+        notes: w.stats?.notes,
+        synapses: w.stats?.synapses,
+        sync: w.sync_type === 'none' ? 'none' : `${w.sync_type} · ${w.sync_status?.state || 'idle'}`,
+      };
+    });
     return m;
   }, [wikis, statusByWiki]);
 
   const handleSelect = (id: string) => {
+    if (id === '__index__') return; // legacy synthetic anchor — no note behind it
     if (constellation) {
       const n = data?.nodes.find((nn) => nn.id === id);
       if (n?.note_id && n.wiki) navigate(`/note/${n.note_id}?wiki=${encodeURIComponent(n.wiki)}`);
     } else {
-      navigate(`/note/${id}`);
+      navigate(`/note/${id}?wiki=${encodeURIComponent(wiki)}`);
     }
   };
 
@@ -214,7 +224,8 @@ export default function GraphPage() {
               onSelect={handleSelect}
               clustered={constellation}
               wikiColors={constellation ? wikiColors : undefined}
-              clusterMeta={constellation ? clusterMeta : undefined}
+              clusterMeta={clusterMeta}
+              currentWiki={wiki}
               librarianFocus={focus}
               librarianRecent={recent}
             />
