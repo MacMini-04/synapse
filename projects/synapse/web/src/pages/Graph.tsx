@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { API, type LibrarianActivity, type Wiki } from '../lib/api';
+import { API, type LibrarianActivity, type SynapseEvent } from '../lib/api';
 import { useWiki } from '../lib/wiki';
 import SynapseGraph3D from '../components/SynapseGraph3D';
+import ActivityPanel from '../components/ActivityPanel';
 import { GraphSkeleton } from '../components/Skeletons';
 
 const SCOPE_KEY = 'synapse_graph_scope';
@@ -19,46 +20,50 @@ function getStoredScope(): Scope {
 
 const VERBS: Record<string, string> = {
   summarize: 'summarizing', tag: 'tagging', link: 'linking',
-  ingest: 'ingesting', digest: 'digesting',
+  ingest: 'ingesting', digest: 'digesting', extract: 'extracting',
+  enrich_index: 'enriching', bridge: 'bridging', curate: 'curating',
 };
 
-/** Map librarian activity onto scene node ids + per-cluster status lines. */
+/* ------------------------------------------------ event-keyed afterglow */
+
+/** Event kinds whose notes get the gold afterglow (spec §5.5). */
+const GLOW_KINDS = new Set(['task_completed', 'note_created', 'note_updated']);
+/** Entries outlive the 8s color fade inside SynapseGraph3D, then drop. */
+const GLOW_MS = 9000;
+
+/** Note ids touched by one event — straight from the server-stamped meta
+ *  (`note_id` on note events, `note_ids` on task_completed; Steps 1–4). */
+function glowNoteIds(e: SynapseEvent): string[] {
+  if (!GLOW_KINDS.has(e.kind)) return [];
+  const meta = (e.meta || {}) as { note_id?: unknown; note_ids?: unknown };
+  const ids: string[] = [];
+  if (Array.isArray(meta.note_ids)) {
+    for (const x of meta.note_ids) if (typeof x === 'string') ids.push(x);
+  }
+  if (typeof meta.note_id === 'string') ids.push(meta.note_id);
+  return ids;
+}
+
+/** Map the agents' claimed tasks onto scene node ids + per-cluster status lines.
+ *  (The afterglow is event-driven — see the `glow` state in GraphPage.) */
 function deriveActivity(
   activity: LibrarianActivity | undefined,
   constellation: boolean,
   wiki: string,
-  seen: Map<string, number>,
-  wikis?: Wiki[],
 ) {
   const focus: Record<string, number> = {};
-  const recent: Record<string, number> = {};
   const statusByWiki: Record<string, string> = {};
-  let chip: string | null = null;
   // guard: a mid-deploy backend can answer with the SPA fallback (an HTML string)
-  if (!activity || !Array.isArray(activity.active) || !Array.isArray(activity.recent)) {
-    return { focus, recent, statusByWiki, chip };
+  if (!activity || !Array.isArray(activity.active)) {
+    return { focus, statusByWiki };
   }
   const toNode = (w: string, n: string) => (constellation ? `${w}:${n}` : n);
   for (const t of activity.active) {
     statusByWiki[t.wiki_id] = `${VERBS[t.task_type] || t.task_type}…`;
     if (!constellation && t.wiki_id !== wiki) continue;
     for (const nid of t.note_ids) focus[toNode(t.wiki_id, nid)] = t.claimed_at;
-    if (!chip) {
-      const wName = wikis?.find((w) => w.id === t.wiki_id)?.name || t.wiki_id;
-      chip = `librarian ${VERBS[t.task_type] || t.task_type} in ${wName}`;
-    }
   }
-  // afterglow fades from when WE first saw the completion, not server time
-  const now = Date.now();
-  for (const t of activity.recent) {
-    if (!constellation && t.wiki_id !== wiki) continue;
-    if (!seen.has(t.task_id)) seen.set(t.task_id, now);
-    const t0 = seen.get(t.task_id)!;
-    if (now - t0 > 9000) continue;
-    for (const nid of t.note_ids) recent[toNode(t.wiki_id, nid)] = t0;
-  }
-  if (seen.size > 500) seen.clear();
-  return { focus, recent, statusByWiki, chip };
+  return { focus, statusByWiki };
 }
 
 export default function GraphPage() {
@@ -83,11 +88,55 @@ export default function GraphPage() {
     refetchInterval: 2000,
   });
 
-  const seenRecent = useRef(new Map<string, number>());
-  const { focus, recent, statusByWiki, chip } = useMemo(
-    () => deriveActivity(activity, constellation, wiki, seenRecent.current, wikis),
-    [activity, constellation, wiki, wikis],
+  /* ---- afterglow state: "{wiki}|{note}" → when WE first saw the event.
+     ActivityPanel owns the app's single /api/events poll and lifts each new
+     batch up here; stamping the client clock (not e.ts) keeps the 8s fade in
+     SynapseGraph3D immune to server clock skew, like the old seen-map did. */
+  const [glow, setGlow] = useState<Record<string, number>>({});
+  const handleEvents = useCallback((batch: SynapseEvent[]) => {
+    const now = Date.now();
+    setGlow((prev) => {
+      const next: Record<string, number> = {};
+      let changed = false;
+      for (const [key, t0] of Object.entries(prev)) {
+        if (now - t0 <= GLOW_MS) next[key] = t0;
+        else changed = true; // expired — fell out of the fade window
+      }
+      for (const e of batch) {
+        for (const nid of glowNoteIds(e)) {
+          const key = `${e.wiki_id}|${nid}`;
+          if (next[key] === undefined) {
+            next[key] = now;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const { focus, statusByWiki } = useMemo(
+    () => deriveActivity(activity, constellation, wiki),
+    [activity, constellation, wiki],
   );
+
+  // event-keyed afterglow → node ids for the current scope
+  const recent = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const [key, t0] of Object.entries(glow)) {
+      const cut = key.indexOf('|');
+      const w = key.slice(0, cut);
+      const nid = key.slice(cut + 1);
+      if (constellation) m[`${w}:${nid}`] = t0;
+      else if (w === wiki) m[nid] = t0;
+    }
+    return m;
+  }, [glow, constellation, wiki]);
+
+  // header chip: how many distinct agents hold a claimed task right now
+  const agentCount = activity && Array.isArray(activity.agents)
+    ? new Set(activity.agents.map((a) => a.agent)).size
+    : 0;
 
   const wikiColors = useMemo(() => {
     const m: Record<string, string> = {};
@@ -117,9 +166,9 @@ export default function GraphPage() {
           {constellation ? <>the constellation, <em>every cluster</em></> : <>the network, <em>at rest</em></>}
         </div>
         <div className="row rise" style={{ alignItems: 'center', gap: 12, animationDelay: '0.15s' }}>
-          {chip && (
-            <span className="librarian-chip" title="a librarian is working">
-              <i className="pulse-dot" /> {chip}
+          {agentCount > 0 && (
+            <span className="librarian-chip" title="agents holding claimed librarian tasks">
+              <i className="pulse-dot" /> {agentCount} agent{agentCount === 1 ? '' : 's'} working
             </span>
           )}
           <div className="scope-toggle" role="tablist" aria-label="graph scope">
@@ -152,24 +201,27 @@ export default function GraphPage() {
           </div>
         </div>
       </div>
-      {isLoading || !data ? (
-        <div className="rise graph-stage" style={{ flex: 1, minHeight: 0, animationDelay: '0.15s' }}>
-          <GraphSkeleton label={constellation ? 'charting the constellation…' : 'calibrating the instrument…'} />
-        </div>
-      ) : (
-        <div className="rise graph-stage" style={{ flex: 1, minHeight: 0, animationDelay: '0.25s' }}>
-          <SynapseGraph3D
-            key={scope}
-            data={data}
-            onSelect={handleSelect}
-            clustered={constellation}
-            wikiColors={constellation ? wikiColors : undefined}
-            clusterMeta={constellation ? clusterMeta : undefined}
-            librarianFocus={focus}
-            librarianRecent={recent}
-          />
-        </div>
-      )}
+      <div className="row" style={{ flex: 1, minHeight: 0, gap: 16, alignItems: 'stretch' }}>
+        {isLoading || !data ? (
+          <div className="rise graph-stage" style={{ flex: 1, minWidth: 0, minHeight: 0, animationDelay: '0.15s' }}>
+            <GraphSkeleton label={constellation ? 'charting the constellation…' : 'calibrating the instrument…'} />
+          </div>
+        ) : (
+          <div className="rise graph-stage" style={{ flex: 1, minWidth: 0, minHeight: 0, animationDelay: '0.25s' }}>
+            <SynapseGraph3D
+              key={scope}
+              data={data}
+              onSelect={handleSelect}
+              clustered={constellation}
+              wikiColors={constellation ? wikiColors : undefined}
+              clusterMeta={constellation ? clusterMeta : undefined}
+              librarianFocus={focus}
+              librarianRecent={recent}
+            />
+          </div>
+        )}
+        <ActivityPanel wikis={wikis} onEvents={handleEvents} />
+      </div>
     </div>
   );
 }

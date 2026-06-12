@@ -333,21 +333,20 @@ function LibrarianCard({ token }: { token: string }) {
           </div>
         ))}
       </div>
-      {activity && activity.workers.length > 0 && (
+      {activity && Array.isArray(activity.agents) && activity.agents.length > 0 && (
         <div style={{ marginTop: 12 }}>
           <div className="mono muted" style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 6 }}>
-            librarians
+            active agents
           </div>
-          {activity.workers.map((w) => (
-            <div key={w.wiki_id} className="row" style={{ alignItems: 'center', gap: 8, padding: '4px 0' }}>
+          {activity.agents.map((a) => (
+            <div key={a.task_id} className="row" style={{ alignItems: 'center', gap: 8, padding: '4px 0' }}>
               <span style={{
                 width: 7, height: 7, borderRadius: '50%', flexShrink: 0,
-                background: w.state === 'working' ? 'var(--gold)' : 'var(--muted)',
-                boxShadow: w.state === 'working' ? '0 0 8px var(--gold)' : 'none',
+                background: 'var(--gold)', boxShadow: '0 0 8px var(--gold)',
               }} />
-              <span className="mono" style={{ fontSize: 12 }}>{w.wiki_id}</span>
+              <span className="mono" style={{ fontSize: 12 }}>{a.agent}</span>
               <span className="mono muted" style={{ fontSize: 11 }}>
-                {w.state === 'working' && w.task ? `${w.task.task_type}…` : 'idle'}
+                {a.task_type}… · {a.wiki_id} · {timeAgo(a.claimed_at)}
               </span>
             </div>
           ))}

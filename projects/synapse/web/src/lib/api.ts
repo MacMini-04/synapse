@@ -7,7 +7,7 @@ import { getWiki } from './wiki';
 export const api = axios.create({ baseURL: '/', headers: { 'Cache-Control': 'no-cache' } });
 
 /** Routes that address wikis explicitly (or span all of them) — no implicit ?wiki=. */
-const WIKI_EXEMPT = ['/api/wikis', '/api/bridges', '/api/librarian'];
+const WIKI_EXEMPT = ['/api/wikis', '/api/bridges', '/api/librarian', '/api/events'];
 
 api.interceptors.request.use((cfg) => {
   cfg.headers.Authorization = `Bearer ${getToken()}`;
@@ -104,11 +104,8 @@ export interface LibrarianQueue {
   tasks: LibrarianTask[];
   counts: Record<LibrarianStatus, number>;
 }
-export interface LibrarianWorkerInfo {
-  wiki_id: string;
-  agent: string;
-  state: 'idle' | 'working';
-  task: { id: string; task_type: string; note_ids: string[]; claimed_at: number } | null;
+export interface LibrarianAgent {
+  agent: string; wiki_id: string; task_type: string; task_id: string; claimed_at: number;
 }
 export interface LibrarianActiveTask {
   task_id: string; wiki_id: string; task_type: string; agent: string;
@@ -119,9 +116,37 @@ export interface LibrarianRecentTask {
   note_ids: string[]; status: 'done' | 'failed'; completed_at: number;
 }
 export interface LibrarianActivity {
-  workers: LibrarianWorkerInfo[];
+  agents: LibrarianAgent[];
   active: LibrarianActiveTask[];
   recent: LibrarianRecentTask[];
+}
+
+/* ---------------------------------------------------------------- events */
+
+export type EventKind =
+  | 'file_ingested' | 'file_updated' | 'file_removed'
+  | 'note_created' | 'note_updated' | 'note_deleted'
+  | 'index_updated' | 'task_queued' | 'task_claimed'
+  | 'task_completed' | 'task_failed' | 'bridge_created'
+  | 'wiki_created' | 'wiki_deleted' | 'sync_started'
+  | 'sync_finished' | 'digest_written' | 'curation_written';
+
+export interface SynapseEvent {
+  id: number;
+  ts: number;                      // unix seconds
+  wiki_id: string;
+  kind: EventKind | string;        // forward-compatible with new kinds
+  actor: string;                   // "server" | "agent:{name}"
+  subject?: string | null;
+  line: string;
+  meta?: Record<string, unknown> | null;
+}
+export interface EventsResponse { events: SynapseEvent[]; last_id: number; }
+
+export interface LibrarianHelp {
+  task_types: Record<string, { payload: Record<string, unknown>; result: Record<string, unknown>; example: Record<string, unknown> }>;
+  auth: Record<string, unknown>;
+  endpoints: Record<string, string>;
 }
 
 export const API = {
@@ -164,6 +189,12 @@ export const API = {
     api.get<LibrarianActivity>('/api/librarian/activity').then((r) => r.data),
   createLibrarianTask: (t: { wiki_id?: string; task_type: string; payload: unknown }) =>
     api.post<LibrarianTask>('/api/librarian/tasks', t).then((r) => r.data),
+  getLibrarianHelp: () =>
+    api.get<LibrarianHelp>('/api/librarian/help').then((r) => r.data),
+
+  /* events */
+  getEvents: (params: { wiki?: string; kinds?: string; since_id?: number; limit?: number }) =>
+    api.get<EventsResponse>('/api/events', { params }).then((r) => r.data),
 };
 
 export function mcpSnippet(): string {
