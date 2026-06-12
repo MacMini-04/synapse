@@ -29,27 +29,70 @@ source:
 | `git`     | `url`, `branch?`, `push?` | clone/pull --rebase; optional commit+push back |
 | `s3`      | `bucket`, `prefix?`, `push?` | `aws s3 sync` down (and up with `push`) |
 
-Manage clusters from the dashboard nav (wiki picker) or Settings, or over HTTP:
-`GET/POST /api/wikis`, `POST /api/wikis/{id}/sync`, `DELETE /api/wikis/{id}`.
+Every sync spec also accepts `mode: vault | source` (default `vault`, the table
+above). Manage clusters from the dashboard nav (wiki picker) or Settings, or over
+HTTP: `GET/POST /api/wikis`, `POST /api/wikis/{id}/sync`, `DELETE /api/wikis/{id}`.
 Every API endpoint accepts `?wiki={id}` (default `default`); MCP tools take a
 `wiki` argument. Admins can link clusters with directed **bridges**
 (`POST /api/bridges`) which appear in the merged graph view (`/api/graph?wiki=__all__`).
 
-## Agent librarian (polled task queue)
+### Source-mode clusters (raw files)
 
-Synapse keeps a ledger of work for agents (summarize / tag / link / ingest /
-digest). Agents poll — no inbound HTTP needed:
+With `"mode": "source"` the synced location is treated as **raw files**, not a
+markdown vault: every file (code, PDF, anything) becomes a stored reference
+(`refs/{ref_id}.md` + original under `/files/…`) and a librarian `extract` task
+produces one markdown **file note** per file at `files/<source-path>.md`. Sync is
+pull-only; deletions upstream are kept and flagged `deleted upstream`, never
+destroyed. Filters: `.gitignore` (git sources), built-in excludes (`.git`,
+`node_modules`, `.venv`, `dist`, `build`, `__pycache__`, hidden files), per-spec
+`include`/`exclude` globs, 25 MB per-file cap.
 
 ```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "My Repo", "sync": {"type": "git", "url": "git@github.com:you/repo.git",
+       "mode": "source", "include": ["src/**", "docs/**"]}}' \
+  http://localhost:8765/api/wikis
+```
+
+Each cluster keeps a server-generated `index.md` (`kind: index` — the gold orb at
+the cluster's center in the graph) listing every file and note; agents enrich it
+with one-liners via `enrich_index` tasks. A reserved **`master`** wiki sits at the
+constellation center: its index catalogs every cluster, and master librarian tasks
+(`bridge`, `digest`, `curate`) weave cross-cluster links, weekly digests, and
+duplicate/contradiction reports. Everything the system does lands in a persistent
+event log (`GET /api/events`, live Activity panel on the Graph page), and recall
+results carry `sources[]` (original file + reference note) plus a `scope` of
+`local` or `constellation` (escalation only when the local answer is weak or
+`scope=all` is requested).
+
+## Librarian over HTTP (no built-in workers)
+
+All LLM work is done by **external agents** over plain HTTP. The server owns the
+queue, validates every posted result against the task type's schema, and applies
+it itself (file writes, reindex, events). A cold agent needs nothing out-of-band:
+
+```bash
+# 0. Discover the contract — every task type with payload/result schema + example
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/api/librarian/help
+
+# 1. Claim the oldest pending task (long-poll up to 60s with ?wait=)
 curl -H "Authorization: Bearer $TOKEN" \
-  'http://localhost:8765/api/librarian/tasks?agent=my-agent'   # claims next task
+  'http://localhost:8765/api/librarian/tasks?agent=my-agent&wait=30'
+
+# 2. Post the typed result back — the server validates and applies it
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"result": {"summary": "..."}}' \
   http://localhost:8765/api/librarian/complete/<task_id>
 ```
 
-Tasks are auto-enqueued after ingest (references → `summarize`, untagged notes
-→ `tag`); claims time out and re-queue after 10 minutes.
+Invalid results get `422` with a reason and the task **stays claimed** so the
+agent can fix and re-post; `{"error": "..."}` marks it failed (`extract` retries
+up to 3 attempts). Abandoned claims re-queue after 10 minutes. Task types:
+`extract`, `summarize`, `tag`, `link`, `enrich_index`, `bridge`, `digest`,
+`curate`. Tasks are auto-enqueued by source sync (`extract`), after ingest
+(references → `summarize`, untagged notes → `tag`), and by the master scheduler
+(`bridge` / `digest` / `curate`). Uploads without an LLM key enqueue an `extract`
+task instead of failing.
 
 ## Quick start (Docker)
 
@@ -73,7 +116,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 cp config.example.yaml config.yaml          # edit auth_token / paths
 ANTHROPIC_API_KEY=sk-ant-... synapse --config config.yaml   # http on :8765
-pytest                                        # 23 tests, offline
+pytest                                        # offline — FakeEmbeddings, no API keys
 ```
 
 Frontend (dev, proxies to the backend on :8765):
@@ -121,8 +164,10 @@ Text / markdown / code / CSV / JSON (read directly), **PDF** and **images**
 
 ## Verification
 
-- `cd server && pytest` → 38 passing tests (storage, parser, indexer, activation
-  trace, Hebbian learning, ingestion with a mocked Anthropic client, MCP tools, REST API,
-  wiki isolation, bridges + merged graph, sync engines, librarian lifecycle).
+- `cd server && pytest` → full offline suite green (storage, parser, indexer,
+  activation + inhibition + escalation, Hebbian learning, ingestion with a mocked
+  Anthropic client, MCP tools, REST API, wiki isolation, bridges + merged graph,
+  sync engines, source-mode reconcile, index notes, master wiki, events, and the
+  HTTP librarian apply layer driven by a fake agent).
 - `cd web && npm run build` → produces `web/dist`.
 - `docker compose up --build` → dashboard + MCP at `http://localhost:8765`.
