@@ -193,9 +193,12 @@ class Indexer:
         if self.notes.get(note_id) is None:
             return False
         conn = self._conn()
+        # Remove ALL edges for this note, learned included — keeping learned
+        # edges here would orphan them, leaving them pointing at a note that
+        # no longer exists (they survive content edits, not deletion).
         conn.execute(
-            "DELETE FROM edges WHERE (src = ? OR dst = ?) AND edge_type != ?",
-            (note_id, note_id, LEARNED_EDGE_TYPE),
+            "DELETE FROM edges WHERE src = ? OR dst = ?",
+            (note_id, note_id),
         )
         conn.commit()
         self._delete_embedding(note_id)
@@ -238,9 +241,10 @@ class Indexer:
         for n in self.notes.list():
             if n.rel_path not in seen_rel:
                 conn = self._conn()
+                # learned edges included — a vanished note must not leave orphans
                 conn.execute(
-                    "DELETE FROM edges WHERE (src = ? OR dst = ?) AND edge_type != ?",
-                    (n.id, n.id, LEARNED_EDGE_TYPE),
+                    "DELETE FROM edges WHERE src = ? OR dst = ?",
+                    (n.id, n.id),
                 )
                 conn.commit()
                 self._delete_embedding(n.id)

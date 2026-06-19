@@ -1,3 +1,6 @@
+from synapse.storage.repos import note_id_for
+
+
 def _write(vault, rel, text):
     p = vault / rel
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -35,3 +38,46 @@ def test_delete_file(vault, indexer, repos):
     indexer.scan_vault()
     assert indexer.delete_file(p) is True
     assert repos.notes.get_by_path("a.md") is None
+
+
+def _learned(repos, src, dst, w=1.5):
+    repos.notes.conn.execute(
+        "INSERT INTO edges (src, dst, edge_type, weight) VALUES (?, ?, 'learned', ?)",
+        (src, dst, w),
+    )
+    repos.notes.conn.commit()
+
+
+def _edges_touching(repos, nid):
+    return repos.notes.conn.execute(
+        "SELECT COUNT(*) FROM edges WHERE src=? OR dst=?", (nid, nid)
+    ).fetchone()[0]
+
+
+def test_delete_file_removes_learned_edges(vault, indexer, repos):
+    """Deleting a note must remove ALL its edges, learned included — otherwise the
+    learned edges become orphans pointing at a note that no longer exists."""
+    pa = _write(vault, "a.md", "# A")
+    _write(vault, "b.md", "# B")
+    indexer.scan_vault()
+    na, nb = note_id_for("a.md"), note_id_for("b.md")
+    _learned(repos, na, nb)
+    _learned(repos, nb, na)
+
+    assert indexer.delete_file(pa) is True
+    assert _edges_touching(repos, na) == 0
+
+
+def test_scan_vault_removes_learned_edges_for_vanished_note(vault, indexer, repos):
+    """A note that disappears from the vault must take its learned edges with it."""
+    pa = _write(vault, "a.md", "# A")
+    _write(vault, "b.md", "# B")
+    indexer.scan_vault()
+    na, nb = note_id_for("a.md"), note_id_for("b.md")
+    _learned(repos, na, nb)
+    _learned(repos, nb, na)
+
+    pa.unlink()  # vanishes from the vault
+    indexer.scan_vault()
+    assert repos.notes.get_by_path("a.md") is None
+    assert _edges_touching(repos, na) == 0

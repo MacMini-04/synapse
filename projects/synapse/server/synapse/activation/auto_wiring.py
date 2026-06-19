@@ -88,6 +88,8 @@ class AutoWiringDaemon:
             FROM firings a
             JOIN firings b ON a.query_id = b.query_id AND a.note_id < b.note_id
             WHERE a.step = b.step
+              AND a.note_id IN (SELECT id FROM notes)
+              AND b.note_id IN (SELECT id FROM notes)
             GROUP BY n1, n2
             HAVING c >= ?
             """,
@@ -123,7 +125,11 @@ class AutoWiringDaemon:
                     (time.time(), n1, n2, weight),
                 )
 
-        # 2. Semantic bridging: high-similarity pairs with no edge
+        # 2. Semantic bridging: connect each note to its top-k most-similar
+        #    peers that have no edge yet. Capped per node (top-k, the same
+        #    fan-out the indexer uses for semantic edges) so a tightly
+        #    clustered set can't saturate into a fully-connected mesh — that
+        #    floods spreading activation and destroys recall selectivity.
         notes = self.repos.notes.list()
         note_ids = [n.id for n in notes]
         if len(note_ids) >= 2:
@@ -133,35 +139,37 @@ class AutoWiringDaemon:
                 mat = np.stack([emb_map[i] for i in ids]).astype(np.float32)
                 sim = mat @ mat.T
                 np.fill_diagonal(sim, -np.inf)
+                top_k = max(1, int(getattr(self.cfg.edges, "semantic_top_k", 6)))
                 for i, nid in enumerate(ids):
-                    for j in range(i + 1, len(ids)):
+                    made = 0
+                    # strongest peers first; stop at the cap or below threshold
+                    for j in np.argsort(-sim[i]):
+                        if made >= top_k:
+                            break
                         s = float(sim[i, j])
                         if s < self.semantic_threshold:
-                            continue
+                            break  # sorted desc -> nothing stronger remains
                         dst = ids[j]
-                        # Check if ANY edge already exists between these two
+                        # skip pairs already connected in either direction
                         existing = conn.execute(
                             "SELECT 1 FROM edges WHERE (src=? AND dst=?) OR (src=? AND dst=?)",
                             (nid, dst, dst, nid),
                         ).fetchone()
                         if existing:
                             continue
-                        # Create a bidirectional learned semantic edge
                         weight = min(self.cfg.learning.max_edge_weight, s)
                         conn.execute(
-                            "INSERT INTO edges (src, dst, edge_type, weight) VALUES (?, ?, 'learned', ?)",
+                            "INSERT INTO edges (src, dst, edge_type, weight) VALUES (?, ?, 'learned', ?) "
+                            "ON CONFLICT(src, dst, edge_type) DO UPDATE SET weight=excluded.weight",
                             (nid, dst, weight),
                         )
-                        conn.execute(
-                            "INSERT INTO edges (src, dst, edge_type, weight) VALUES (?, ?, 'learned', ?)",
-                            (dst, nid, weight),
-                        )
-                        summary.wired += 2
+                        summary.wired += 1
                         conn.execute(
                             "INSERT INTO auto_wiring_log (run_at, source, target, edge_type, weight, reason) "
                             "VALUES (?, ?, ?, 'learned', ?, 'semantic bridging')",
                             (time.time(), nid, dst, weight),
                         )
+                        made += 1
 
         # 3. Pathway strengthening: edges on successful recall paths
         success_queries = conn.execute(
@@ -178,8 +186,12 @@ class AutoWiringDaemon:
             for i in range(len(firings) - 1):
                 src = firings[i]["note_id"]
                 dst = firings[i + 1]["note_id"]
+                # Only LEARNED edges may be strengthened. Without the type
+                # filter this clobbered the co-located semantic/tag/link edge
+                # too, inflating its weight to the ceiling and destroying the
+                # cosine-similarity / base-weight meaning the engine relies on.
                 existing = conn.execute(
-                    "SELECT weight FROM edges WHERE src=? AND dst=?",
+                    "SELECT weight FROM edges WHERE src=? AND dst=? AND edge_type='learned'",
                     (src, dst),
                 ).fetchone()
                 if existing:
@@ -188,7 +200,7 @@ class AutoWiringDaemon:
                         existing["weight"] + self.strengthen_success_boost,
                     )
                     conn.execute(
-                        "UPDATE edges SET weight=? WHERE src=? AND dst=?",
+                        "UPDATE edges SET weight=? WHERE src=? AND dst=? AND edge_type='learned'",
                         (new_w, src, dst),
                     )
                     summary.strengthened += 1
