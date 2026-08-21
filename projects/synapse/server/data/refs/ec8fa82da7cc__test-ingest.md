@@ -1,1 +1,0 @@
-Synapse is a neural memory system using markdown notes as neurons and links as weighted synapses.

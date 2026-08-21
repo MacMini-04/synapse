@@ -10,6 +10,10 @@ import UploadPage from './pages/Upload';
 import NotesPage from './pages/Notes';
 import NotePage from './pages/Note';
 import SettingsPage from './pages/Settings';
+import PalacePage from './pages/Palace';
+import AccountPage from './pages/Account';
+import KnowledgeAgentPage from './pages/KnowledgeAgent';
+import KnowledgeProductsPage from './pages/KnowledgeProducts';
 
 /** Thin teal sine sparkline that ticks continuously and spikes on recall. */
 function Heartbeat({ recalls }: { recalls: number }) {
@@ -90,10 +94,14 @@ export default function App() {
       <nav className="nav">
         <div className="brand">SYN<span className="glint">APSE</span></div>
         <WikiSwitcher />
+        <NavLink to="/agent">Agent</NavLink>
+        <NavLink to="/products">Products</NavLink>
+        <NavLink to="/palace">Palace</NavLink>
         <NavLink to="/graph">Graph</NavLink>
         <NavLink to="/recall">Recall</NavLink>
         <NavLink to="/upload">Upload</NavLink>
         <NavLink to="/notes">Notes</NavLink>
+        <NavLink to="/account">Account</NavLink>
         <NavLink to="/settings">Settings</NavLink>
         <div className="spacer" />
         <div className="telemetry">
@@ -109,12 +117,16 @@ export default function App() {
       <div className="main">
         <div className="page" key={location.pathname}>
           <Routes location={location}>
-            <Route path="/" element={<Navigate to="/graph" replace />} />
+            <Route path="/" element={<Navigate to="/palace" replace />} />
+            <Route path="/agent" element={<KnowledgeAgentPage />} />
+            <Route path="/products" element={<KnowledgeProductsPage />} />
+            <Route path="/palace" element={<PalacePage />} />
             <Route path="/graph" element={<GraphPage />} />
             <Route path="/recall" element={<RecallPage />} />
             <Route path="/upload" element={<UploadPage />} />
             <Route path="/notes" element={<NotesPage />} />
             <Route path="/note/:id" element={<NotePage />} />
+            <Route path="/account" element={<AccountPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
         </div>

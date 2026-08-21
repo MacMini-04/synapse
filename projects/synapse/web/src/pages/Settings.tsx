@@ -1,11 +1,11 @@
 import { useState, type CSSProperties, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { getToken, setToken } from '../lib/auth';
 import { API, mcpSnippet, type CreateWikiBody, type SyncType, type Wiki } from '../lib/api';
 import { DEFAULT_WIKI, setWiki as activateWiki, useWiki } from '../lib/wiki';
 import { setTheme, useTheme } from '../lib/theme';
 import { timeAgo } from '../lib/time';
 import { SkeletonLines } from '../components/Skeletons';
+import ApiKeysPanel from '../components/ApiKeysPanel';
 
 function origin() {
   return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8765';
@@ -291,7 +291,7 @@ function CreateClusterCard() {
 
 /* ----------------------------------------------------------- librarian */
 
-function LibrarianCard({ token }: { token: string }) {
+function LibrarianCard() {
   const o = origin();
   const wiki = useWiki();
   const { data } = useQuery({
@@ -310,11 +310,11 @@ function LibrarianCard({ token }: { token: string }) {
   const snippet = [
     '# Poll for work — atomically claims the oldest pending task',
     `curl "${o}/api/librarian/tasks?agent=my-librarian" \\`,
-    `  -H "Authorization: Bearer ${token}"`,
+    `  -H "Authorization: Bearer <session credential>"`,
     '',
     '# Finish (or fail) a claimed task',
     `curl -X POST "${o}/api/librarian/complete/<task_id>" \\`,
-    `  -H "Authorization: Bearer ${token}" \\`,
+    `  -H "Authorization: Bearer <session credential>" \\`,
     `  -H "Content-Type: application/json" -d '{"result":"…"}'`,
   ].join('\n');
 
@@ -398,37 +398,31 @@ function AppearanceCard() {
 /* ----------------------------------------------------------- page */
 
 export default function SettingsPage() {
-  const [token, setTok] = useState(getToken());
-  const [saved, setSaved] = useState(false);
   const o = origin();
-
-  function save() {
-    setToken(token);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
-  }
 
   const httpExamples = [
     '# Retrieve (fire the network) — JSON',
-    `curl "${o}/api/recall?q=spreading%20activation&token=${token}"`,
+    `curl "${o}/api/recall?q=spreading%20activation" \\\\`,
+    `  -H "Authorization: Bearer <session credential>"`,
     '',
     '# Retrieve as ready-to-paste markdown',
     `curl "${o}/api/recall?q=how%20does%20recall%20work&format=markdown" \\\n`,
-    `  -H "Authorization: Bearer ${token}"`,
+    `  -H "Authorization: Bearer <session credential>"`,
     '',
     '# Teach the network a recall was useful (Hebbian)',
     `curl -X POST "${o}/api/recall/<query_id>/outcome" \\\n`,
-    `  -H "Authorization: Bearer ${token}" \\\n`,
+    `  -H "Authorization: Bearer <session credential>" \\\n`,
     `  -H "Content-Type: application/json" -d '{"outcome":"success"}'`,
     '',
     '# Ingest text straight into the graph (needs ANTHROPIC_API_KEY on the server)',
     `curl -X POST "${o}/api/ingest" \\\n`,
-    `  -H "Authorization: Bearer ${token}" \\\n`,
+    `  -H "Authorization: Bearer <session credential>" \\\n`,
     `  -H "Content-Type: application/json" \\\n`,
     `  -d '{"filename":"snippet.md","text":"...knowledge to remember..."}'`,
     '',
     '# Address a specific cluster from any endpoint',
-    `curl "${o}/api/recall?q=…&wiki=research&token=${token}"`,
+    `curl "${o}/api/recall?q=…&wiki=research" \\\\`,
+    `  -H "Authorization: Bearer <session credential>"`,
   ].join('\n');
 
   return (
@@ -437,21 +431,9 @@ export default function SettingsPage() {
 
       <ClustersCard />
       <CreateClusterCard />
-      <LibrarianCard token={token} />
+      <LibrarianCard />
       <AppearanceCard />
-
-      <div className="card rise" style={{ animationDelay: '0.3s' }}>
-        <h3>API token</h3>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Must match <code>server.auth_token</code> in the backend config. Sent as a bearer header,
-          an <code>X-Synapse-Token</code> header, or a <code>?token=</code> query param.
-        </p>
-        <div className="controls">
-          <input value={token} onChange={(e) => setTok(e.target.value)} />
-          <button className="primary" onClick={save}>Save</button>
-          {saved && <span className="muted">saved ✓</span>}
-        </div>
-      </div>
+      <ApiKeysPanel />
 
       <div className="card rise" style={{ animationDelay: '0.35s' }}>
         <h3>Agent access — HTTP</h3>

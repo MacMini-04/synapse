@@ -248,6 +248,19 @@ def test_librarian_failure_and_filters(client):
     )
 
 
+def test_librarian_enqueue_wakes_worker_without_poll_delay(client):
+    queue = client.app.state.librarian
+    signal = queue.wake_signal("default")
+    assert not signal.acquire(blocking=False)
+
+    queued = client.post(
+        "/api/librarian/tasks", headers=AUTH,
+        json={"task_type": "digest", "payload": {}},
+    )
+    assert queued.status_code == 201, queued.text
+    assert signal.acquire(timeout=0.1)
+
+
 def test_librarian_auto_enqueue_after_ingest(client):
     files = {"file": ("ideas.txt", b"some source text about ideas", "text/plain")}
     r = client.post("/api/upload", headers=AUTH, files=files)
@@ -257,6 +270,39 @@ def test_librarian_auto_enqueue_after_ingest(client):
     assert queue["counts"]["pending"] >= 1
     types = {t["task_type"] for t in queue["tasks"]}
     assert "summarize" in types
+    assert "link" in types
+
+
+def test_librarian_auto_enqueue_after_note_create_and_update(client):
+    created = client.post(
+        "/api/notes", headers=AUTH,
+        json={"path": "inbox/new-fact.md", "content": "# New fact\nFresh information."},
+    )
+    assert created.status_code == 201, created.text
+    note_id = created.json()["id"]
+
+    queue = client.get("/api/librarian/queue", headers=AUTH).json()
+    tasks = [t for t in queue["tasks"] if t["payload"].get("note_id") == note_id]
+    assert {t["task_type"] for t in tasks} == {"tag", "link"}
+
+    for task in tasks:
+        completed = client.post(
+            f"/api/librarian/complete/{task['id']}", headers=AUTH,
+            json={"result": {"test": True}},
+        )
+        assert completed.status_code == 200, completed.text
+
+    updated = client.put(
+        f"/api/notes/{note_id}", headers=AUTH,
+        json={"content": "# New fact\nFresh information with an added detail."},
+    )
+    assert updated.status_code == 200, updated.text
+    queue = client.get("/api/librarian/queue", headers=AUTH).json()
+    open_tasks = [
+        t for t in queue["tasks"]
+        if t["payload"].get("note_id") == note_id and t["status"] == "pending"
+    ]
+    assert {t["task_type"] for t in open_tasks} == {"tag", "link"}
 
 
 def test_s3_sync_requires_bucket(client):

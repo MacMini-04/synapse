@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 import uuid
 from typing import List, Optional
@@ -52,6 +53,13 @@ class LibrarianQueue:
     def __init__(self, conn: sqlite3.Connection, claim_timeout_seconds: int = 600) -> None:
         self.conn = conn
         self.claim_timeout = claim_timeout_seconds
+        self._wake_signals: dict[str, threading.Semaphore] = {}
+        self._wake_lock = threading.Lock()
+
+    def wake_signal(self, wiki_id: str) -> threading.Semaphore:
+        """Return the signal released for every enqueue in this wiki."""
+        with self._wake_lock:
+            return self._wake_signals.setdefault(wiki_id, threading.Semaphore(0))
 
     def enqueue(self, wiki_id: str, task_type: str, payload: dict) -> dict:
         if task_type not in TASK_TYPES:
@@ -63,6 +71,7 @@ class LibrarianQueue:
             (task_id, wiki_id, task_type, json.dumps(payload), time.time()),
         )
         self.conn.commit()
+        self.wake_signal(wiki_id).release()
         return self.get(task_id)
 
     def enqueue_if_absent(self, wiki_id: str, task_type: str, note_id: str, payload: dict) -> Optional[dict]:
@@ -181,29 +190,32 @@ class LibrarianQueue:
         return out
 
 
+def enqueue_note(queue: LibrarianQueue, wiki_id: str, note) -> None:
+    """Queue every applicable librarian pass for one new or changed note."""
+    snippet = (note.content or "")[:280]
+    payload = {"note_id": note.id, "path": note.rel_path, "content_snippet": snippet}
+    if note.kind == "reference":
+        queue.enqueue_if_absent(wiki_id, "summarize", note.id, payload)
+    else:
+        if not note.tags:
+            queue.enqueue_if_absent(wiki_id, "tag", note.id, payload)
+        queue.enqueue_if_absent(wiki_id, "link", note.id, payload)
+
+
 def enqueue_after_ingest(queue: LibrarianQueue, wiki_id: str, summary, repos) -> None:
-    """Auto-enqueue follow-up work for freshly ingested notes. Never raises."""
+    """Auto-enqueue follow-up work for all notes touched by an ingest. Never raises."""
     try:
         from ..storage.repos import note_id_for
 
         paths = list(getattr(summary, "created", []) or [])
+        paths.extend(getattr(summary, "appended", []) or [])
         ref_path = getattr(summary, "reference_path", None)
         if ref_path:
             paths.append(ref_path)
-        for rel_path in paths:
+        for rel_path in dict.fromkeys(paths):
             note = repos.notes.get(note_id_for(rel_path))
             if note is None:
                 continue
-            snippet = (note.content or "")[:280]
-            if note.kind == "reference":
-                queue.enqueue_if_absent(
-                    wiki_id, "summarize", note.id,
-                    {"note_id": note.id, "path": note.rel_path, "content_snippet": snippet},
-                )
-            elif not note.tags:
-                queue.enqueue_if_absent(
-                    wiki_id, "tag", note.id,
-                    {"note_id": note.id, "path": note.rel_path, "content_snippet": snippet},
-                )
+            enqueue_note(queue, wiki_id, note)
     except Exception:  # noqa: BLE001
         log.exception("librarian auto-enqueue failed")

@@ -1,1 +1,0 @@
-NeuronWiki uses spreading activation to surface related concepts from a knowledge graph.

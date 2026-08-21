@@ -133,7 +133,7 @@ def _make_lifespan(cfg: SynapseConfig):
         # Start auto-wiring daemon
         try:
             wiring_state = _start_auto_wiring(deps)
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("auto-wiring start failed")
         app.state.wiring_state = wiring_state
 
@@ -145,7 +145,7 @@ def _make_lifespan(cfg: SynapseConfig):
             sync_state = sync_mod.start_sync_thread(
                 deps.registry, cfg.wikis.sync_interval_seconds
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("wiki sync thread start failed")
         app.state.sync_state = sync_state
 
@@ -159,7 +159,7 @@ def _make_lifespan(cfg: SynapseConfig):
                     deps.registry, deps.librarian, cfg, brain=build_brain(cfg)
                 )
                 librarian_manager.start()
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("librarian workers start failed")
         app.state.librarian_manager = librarian_manager
 
@@ -178,18 +178,27 @@ def _make_lifespan(cfg: SynapseConfig):
                     vault_root=deps.vault_root,
                     refs_dir=deps.refs_dir,
                     registry=deps.registry,
+                    librarian=deps.librarian,
                 )
             )
-            http_fn = getattr(mcp, "streamable_http_app", None)
-            app.state.mcp_http_app = http_fn() if http_fn else mcp
+            mcp_http_app = _mcp_http_app(mcp)
+            app.state.mcp_http_app = mcp_http_app
 
-            # FastAPI doesn't forward lifespan to mounted apps; we must manually
-            # start the FastMCP session manager's task group here.
-            sm = getattr(mcp, "session_manager", None)
-            if sm:
-                mcp_cm = sm.run()
+            # FastAPI doesn't forward lifespan to mounted apps. FastMCP 3 exposes
+            # the lifecycle on the returned Starlette app; legacy MCP exposed a
+            # session manager directly.
+            lifespan_context = getattr(
+                getattr(mcp_http_app, "router", None), "lifespan_context", None
+            )
+            if lifespan_context:
+                mcp_cm = lifespan_context(mcp_http_app)
                 await mcp_cm.__aenter__()
-        except Exception:  # noqa: BLE001
+            else:
+                sm = getattr(mcp, "session_manager", None)
+                if sm:
+                    mcp_cm = sm.run()
+                    await mcp_cm.__aenter__()
+        except Exception:
             log.exception("MCP server init failed")
 
         try:
@@ -204,7 +213,7 @@ def _make_lifespan(cfg: SynapseConfig):
             if mcp_cm is not None:
                 try:
                     await mcp_cm.__aexit__(None, None, None)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.exception("MCP session manager shutdown failed")
             deps.registry.stop_all()  # watchers + per-wiki conns + meta conn
 
@@ -218,6 +227,19 @@ _PLACEHOLDER_HTML = """<!doctype html><html><head><title>Synapse</title></head>
 (<code>npm run build</code>) or run <code>npm run dev</code> to use the UI.</p>
 <p>API is at <code>/api</code>; MCP at <code>/mcp</code>. Auth via the configured token.</p>
 </body></html>"""
+
+
+def _mcp_http_app(mcp):
+    """Return a callable ASGI app across legacy MCP and FastMCP 3 releases."""
+    legacy = getattr(mcp, "streamable_http_app", None)
+    if callable(legacy):
+        return legacy()
+    current = getattr(mcp, "http_app", None)
+    if callable(current):
+        return current(path="/", stateless_http=True)
+    if callable(mcp):
+        return mcp
+    raise TypeError("MCP server exposes no ASGI HTTP application")
 
 
 def _mount_mcp(app: FastAPI) -> None:

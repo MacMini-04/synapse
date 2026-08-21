@@ -96,6 +96,7 @@ a:hover { color: var(--fire); }
   align-items: center;
   gap: 4px;
   padding: 10px 24px;
+  overflow-x: auto;
   background: var(--nav-glass);
   backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--border);
@@ -814,3 +815,111 @@ input[type='range']::-webkit-slider-thumb {
 .librarian-chip { display: inline-flex; align-items: center; gap: 7px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.04em; color: var(--gold); border: 1px solid rgba(212, 168, 67, 0.35); padding: 4px 11px; border-radius: 999px; background: rgba(212, 168, 67, 0.08); white-space: nowrap; }
 .librarian-chip .pulse-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fire); animation: chipPulse 1.6s ease-in-out infinite; }
 @keyframes chipPulse { 0%, 100% { opacity: 0.4; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
+
+/* --------------------------------------------------------- knowledge palace */
+.palace-page { min-height: 100%; gap: 20px; }
+.palace-hero {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 32px;
+  padding: 4px 2px 2px;
+}
+.palace-hero p {
+  max-width: 720px;
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.palace-eyebrow, .palace-section-label {
+  color: var(--teal);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+.palace-metrics { display: flex; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; flex-shrink: 0; }
+.palace-metrics div { min-width: 92px; padding: 11px 14px; background: var(--panel); text-align: right; }
+.palace-metrics div + div { border-left: 1px solid var(--border); }
+.palace-metrics strong { display: block; color: var(--gold); font-family: var(--font-mono); font-size: 20px; font-weight: 500; }
+.palace-metrics span { display: block; color: var(--muted); font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; }
+.palace-shell {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--panel);
+  box-shadow: var(--shadow-card);
+}
+.palace-rooms { padding: 18px 12px; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--panel-2) 55%, var(--panel)); overflow: auto; }
+.palace-rooms .palace-section-label { padding: 0 10px; }
+.palace-rooms > button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 9px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  margin: 2px 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+}
+.palace-rooms > button:hover { background: rgba(255,255,255,0.025); color: var(--ink); border-color: var(--border); }
+.palace-rooms > button.active { background: rgba(61,186,170,0.07); color: var(--ink); border-color: rgba(61,186,170,0.3); }
+.palace-rooms > button b { font-size: 10px; color: var(--muted); font-weight: 400; }
+.room-mark { width: 7px; height: 7px; border-radius: 2px; background: var(--gold); box-shadow: 0 0 8px rgba(212,168,67,0.25); }
+.room-mark.all { border-radius: 50%; background: var(--teal); }
+.room-mark.source { background: var(--violet); box-shadow: 0 0 8px rgba(155,127,212,0.25); }
+.palace-boundary { display: flex; align-items: flex-start; gap: 10px; margin: 18px 10px 0; padding-top: 14px; border-top: 1px solid var(--border); color: var(--muted); }
+.boundary-light { width: 7px; height: 7px; margin-top: 4px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 7px rgba(95,184,138,0.45); flex-shrink: 0; }
+.palace-boundary b, .palace-boundary small { display: block; }
+.palace-boundary b { color: var(--ink); font-family: var(--font-mono); font-size: 10px; font-weight: 500; }
+.palace-boundary small { margin-top: 3px; font-size: 10px; line-height: 1.35; }
+.palace-drawers { min-width: 0; padding: 20px; overflow: auto; }
+.palace-toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 18px; }
+.palace-toolbar strong { font-family: var(--font-display); font-size: 22px; font-weight: 400; }
+.palace-toolbar input { width: min(390px, 48%); padding: 8px 12px; border-radius: 7px; }
+.drawer-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 9px; }
+.drawer {
+  min-height: 142px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255,255,255,0.018);
+  text-align: left;
+}
+.drawer:hover { border-color: rgba(212,168,67,0.35); background: rgba(255,255,255,0.03); transform: translateY(-1px); }
+.drawer-topline { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.drawer-kind { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--teal); }
+.drawer-kind.reference { color: var(--violet); }
+.drawer-degree { color: var(--muted); font-family: var(--font-mono); font-size: 9px; }
+.drawer > strong { color: var(--ink); font-size: 13px; font-weight: 500; line-height: 1.35; }
+.drawer code { display: block; margin-top: 5px; color: var(--muted); font-family: var(--font-mono); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-tags { margin-top: auto; padding-top: 12px; display: flex; flex-wrap: wrap; gap: 5px; }
+.drawer-tags span { color: var(--gold-dim); font-family: var(--font-mono); font-size: 9px; }
+.palace-empty { padding: 60px 20px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); text-align: center; }
+
+@media (max-width: 900px) {
+  .palace-hero { align-items: flex-start; flex-direction: column; }
+  .palace-metrics { width: 100%; }
+  .palace-metrics div { flex: 1; text-align: left; }
+  .palace-shell { grid-template-columns: 180px minmax(0, 1fr); }
+}
+@media (max-width: 680px) {
+  .palace-shell { display: flex; flex-direction: column; }
+  .palace-rooms { border-right: 0; border-bottom: 1px solid var(--border); max-height: 220px; }
+  .palace-toolbar { align-items: stretch; flex-direction: column; gap: 12px; }
+  .palace-toolbar input { width: 100%; }
+  .drawer-grid { grid-template-columns: 1fr; }
+}

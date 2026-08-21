@@ -369,13 +369,17 @@ class LibrarianWorkerManager:
     def _loop(self, worker: LibrarianWorker) -> None:
         poll = max(0.05, self.cfg.librarian.worker_poll_seconds)
         cooldown = max(0.0, self.cfg.librarian.worker_cooldown_seconds)
+        wake = self.queue.wake_signal(worker.ctx.id)
         while not self._stop.is_set() and self.workers.get(worker.ctx.id) is worker:
             try:
                 worked = worker.run_once()
             except Exception:  # noqa: BLE001
                 log.exception("librarian[%s]: loop error", worker.ctx.id)
                 worked = False
-            self._stop.wait(cooldown if worked else poll)
+            if worked:
+                self._stop.wait(cooldown)
+            else:
+                wake.acquire(timeout=poll)
 
     def start(self) -> None:
         self.reconcile()

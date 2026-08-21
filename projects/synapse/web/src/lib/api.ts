@@ -7,10 +7,11 @@ import { getWiki } from './wiki';
 export const api = axios.create({ baseURL: '/', headers: { 'Cache-Control': 'no-cache' } });
 
 /** Routes that address wikis explicitly (or span all of them) — no implicit ?wiki=. */
-const WIKI_EXEMPT = ['/api/wikis', '/api/bridges', '/api/librarian'];
+const WIKI_EXEMPT = ['/api/wikis', '/api/bridges', '/api/librarian', '/api/account', '/api/knowledge-products'];
 
 api.interceptors.request.use((cfg) => {
-  cfg.headers.Authorization = `Bearer ${getToken()}`;
+  const token = getToken();
+  if (token) cfg.headers.Authorization = `Bearer ${token}`;
   const url = cfg.url || '';
   if (url.startsWith('/api') && !WIKI_EXEMPT.some((p) => url.startsWith(p))) {
     const params: Record<string, unknown> = (cfg.params = cfg.params ?? {});
@@ -52,6 +53,70 @@ export interface RecallHistoryItem { id: string; text: string; outcome?: string;
 export interface UploadResult {
   reference_id: string; reference_path: string; original_filename: string;
   created: string[]; appended: string[]; errors: string[]; summary: string;
+}
+
+/* -------------------------------------------------------- desktop account */
+
+export type MicrosoftConnectionState = 'disconnected' | 'connecting' | 'pending' | 'connected' | 'error';
+export interface AccountConnection {
+  server_url: string;
+  microsoft: {
+    status: MicrosoftConnectionState;
+    display_name?: string | null;
+    email?: string | null;
+    error?: string | null;
+  };
+}
+export interface DeviceLoginStart {
+  transaction_id: string; user_code: string; verification_uri: string;
+  expires_in: number; interval: number;
+}
+export interface SafeAccount {
+  user_id: string; provider: string; email?: string | null; display_name?: string | null;
+}
+export type DeviceLoginStatus =
+  | { status: 'pending' }
+  | { status: 'complete'; session_token: string; account: SafeAccount };
+
+export interface KnowledgeCitation {
+  marker: string; provider: string; source_id?: string | null; title?: string | null;
+  uri?: string | null; excerpt?: string | null; metadata?: Record<string, unknown>;
+}
+export interface KnowledgeChatMessage { role: 'user' | 'assistant'; content: string; }
+export interface KnowledgeChatResponse {
+  id: string; model: 'synapse-knowledge';
+  choices: { index: number; message: KnowledgeChatMessage; finish_reason: string }[];
+  citations?: KnowledgeCitation[];
+}
+
+export type KnowledgeProductStatus = 'active' | 'pending' | 'running' | 'error' | 'cancelled';
+export interface KnowledgeProduct {
+  product_id: string; destination_wiki_id: string; request: string;
+  source_selectors: Record<string, unknown>; desired_views: unknown[];
+  update_cadence: string; citation_policy: string; status: KnowledgeProductStatus;
+  revision: number; created_at: string; updated_at: string;
+}
+export interface CreateKnowledgeProductBody {
+  request: string; source_selectors: Record<string, unknown>; desired_views: unknown[];
+  update_cadence: string; citation_policy: string;
+}
+export type UpdateKnowledgeProductBody = Partial<CreateKnowledgeProductBody>;
+
+export const API_KEY_SCOPES = [
+  'knowledge.read',
+  'knowledge.file',
+  'knowledge.maintain',
+  'knowledge.locate',
+  'onedrive.plan',
+  'onedrive.approve',
+  'onedrive.execute',
+] as const;
+export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
+export interface ApiKeySummary {
+  key_id: string; label?: string | null; scopes: ApiKeyScope[]; created_at: string; revoked_at?: string | null;
+}
+export interface GeneratedApiKey {
+  key_id: string; token: string; label?: string | null; scopes: ApiKeyScope[];
 }
 
 /* ------------------------------------------------------------- multi-wiki */
@@ -145,6 +210,35 @@ export const API = {
     return api.post<UploadResult>('/api/upload', fd).then((r) => r.data);
   },
 
+  /* desktop account and Microsoft device login */
+  accountConnection: () => api.get<AccountConnection>('/api/account/connection').then((r) => r.data),
+  startMicrosoftLogin: () => api.post<DeviceLoginStart>('/api/account/microsoft/device-login').then((r) => r.data),
+  pollMicrosoftLogin: (transactionId: string) =>
+    api.get<DeviceLoginStatus>(`/api/account/microsoft/device-login/${encodeURIComponent(transactionId)}`).then((r) => r.data),
+  logout: () => api.post('/api/account/logout').then(() => undefined),
+
+  /* OpenAI-compatible, read-only knowledge agent */
+  knowledgeChat: (messages: KnowledgeChatMessage[]) =>
+    api.post<KnowledgeChatResponse>('/v1/chat/completions', {
+      model: 'synapse-knowledge', messages, stream: false,
+    }).then((r) => r.data),
+
+  /* maintained knowledge products */
+  knowledgeProducts: () => api.get<KnowledgeProduct[]>('/api/knowledge-products').then((r) => r.data),
+  createKnowledgeProduct: (body: CreateKnowledgeProductBody) =>
+    api.post<KnowledgeProduct>('/api/knowledge-products', body).then((r) => r.data),
+  updateKnowledgeProduct: (productId: string, body: UpdateKnowledgeProductBody) =>
+    api.patch<KnowledgeProduct>(`/api/knowledge-products/${encodeURIComponent(productId)}`, body).then((r) => r.data),
+  cancelKnowledgeProduct: (productId: string) =>
+    api.post<KnowledgeProduct>(`/api/knowledge-products/${encodeURIComponent(productId)}/cancel`).then((r) => r.data),
+
+  /* API key metadata and one-time creation response */
+  apiKeys: () => api.get<ApiKeySummary[]>('/api/account/api-keys').then((r) => r.data),
+  createApiKey: (body: { label: string; scopes: ApiKeyScope[] }) =>
+    api.post<GeneratedApiKey>('/api/account/api-keys', body).then((r) => r.data),
+  revokeApiKey: (keyId: string) =>
+    api.delete(`/api/account/api-keys/${encodeURIComponent(keyId)}`).then(() => undefined),
+
   /* clusters */
   wikis: () => api.get<Wiki[]>('/api/wikis').then((r) => r.data),
   createWiki: (body: CreateWikiBody) => api.post<Wiki>('/api/wikis', body).then((r) => r.data),
@@ -169,7 +263,7 @@ export const API = {
 export function mcpSnippet(): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8765';
   return JSON.stringify(
-    { mcpServers: { synapse: { url: `${origin}/mcp`, headers: { Authorization: `Bearer ${getToken()}` } } } },
+    { mcpServers: { synapse: { url: `${origin}/mcp`, headers: { Authorization: 'Bearer <session credential>' } } } },
     null,
     2,
   );

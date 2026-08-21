@@ -90,6 +90,15 @@ def _librarian(request: Request):
     return getattr(request.app.state, "librarian", None)
 
 
+def _enqueue_note_followups(request: Request, wiki: str, note) -> None:
+    queue = _librarian(request)
+    if queue is None:
+        return
+    from ..wikis.librarian import enqueue_note
+
+    enqueue_note(queue, wiki, note)
+
+
 def _graph_payload(repos, *, id_prefix: str = "", wiki: str | None = None) -> tuple[list, list, list[str]]:
     g = build_graph(repos, use_cache=True)
     nodes: list[GraphNode] = []
@@ -237,6 +246,7 @@ def update_note(
     indexer.rebuild_edges()
     invalidate_graph()
     updated = repos.notes.get(note_id)
+    _enqueue_note_followups(request, wiki, updated)
     return NoteResponse(
         id=updated.id, path=updated.rel_path, title=updated.title, tags=updated.tags,
         kind=updated.kind, source_ref=updated.source_ref, content=updated.content,
@@ -264,6 +274,7 @@ def create_note(request: Request, body: NoteCreateRequest, wiki: str = WIKI_PARA
     indexer.rebuild_edges()
     invalidate_graph()
     n = repos.notes.get(note_id_for(rel))
+    _enqueue_note_followups(request, wiki, n)
     return NoteResponse(
         id=n.id, path=n.rel_path, title=n.title, tags=n.tags, kind=n.kind,
         source_ref=n.source_ref, content=n.content, neighbors=_neighbors(repos, n.id),

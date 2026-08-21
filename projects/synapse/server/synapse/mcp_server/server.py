@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 from ..activation.learning import apply_outcome
@@ -30,6 +30,7 @@ class Deps:
     vault_root: Path
     refs_dir: Path
     registry: Any = None  # WikiRegistry; None in legacy single-wiki setups
+    librarian: Any = None  # shared LibrarianQueue; None when librarians are disabled
 
 
 def _wiki_ctx(deps: Deps, wiki: str):
@@ -46,8 +47,8 @@ def _wiki_ctx(deps: Deps, wiki: str):
 
 class RecallNode(BaseModel):
     id: str
-    title: Optional[str] = None
-    path: Optional[str] = None
+    title: str | None = None
+    path: str | None = None
     kind: str = "note"
     activation: float
     step: int
@@ -56,25 +57,32 @@ class RecallNode(BaseModel):
 
 class RecallOutput(BaseModel):
     query_id: str
-    nodes: List[RecallNode]
+    nodes: list[RecallNode]
     markdown: str
 
 
 class NoteOutput(BaseModel):
     id: str
     rel_path: str
-    title: Optional[str] = None
-    tags: List[str] = Field(default_factory=list)
+    title: str | None = None
+    tags: list[str] = Field(default_factory=list)
     kind: str = "note"
     content: str = ""
 
 
 def get_tool_fn(mcp: FastMCP, name: str):
     """Test helper: return the raw Python callable backing a registered tool."""
-    tool = mcp._tool_manager.get_tool(name)
-    if tool is None:
-        raise KeyError(f"no tool named {name!r}")
-    return tool.fn
+    legacy = getattr(mcp, "_tool_manager", None)
+    if legacy is not None:
+        tool = legacy.get_tool(name)
+        if tool is not None:
+            return tool.fn
+    provider = getattr(mcp, "local_provider", None)
+    components = getattr(provider, "_components", {})
+    for component in components.values():
+        if getattr(component, "name", None) == name and hasattr(component, "fn"):
+            return component.fn
+    raise KeyError(f"no tool named {name!r}")
 
 
 def build_mcp_server(deps: Deps) -> FastMCP:
@@ -107,11 +115,11 @@ def build_mcp_server(deps: Deps) -> FastMCP:
 
     @mcp.tool()
     def get_note(
-        id: Optional[str] = None, path: Optional[str] = None, wiki: str = "default"
+        id: str | None = None, path: str | None = None, wiki: str = "default"
     ) -> NoteOutput:
         """Fetch a note by id or vault-relative path."""
         repos = _wiki_ctx(deps, wiki).repos
-        note: Optional[Note] = None
+        note: Note | None = None
         if id:
             note = repos.notes.get(id)
         if note is None and path:
@@ -137,6 +145,10 @@ def build_mcp_server(deps: Deps) -> FastMCP:
         abs_path.write_text(content, encoding="utf-8")
         note = ctx.indexer.index_file(abs_path) or ctx.repos.notes.get(note_id_for(rel))
         ctx.indexer.rebuild_edges()
+        if deps.librarian is not None:
+            from ..wikis.librarian import enqueue_note
+
+            enqueue_note(deps.librarian, wiki, note)
         return NoteOutput(
             id=note.id, rel_path=note.rel_path, title=note.title,
             tags=list(note.tags or []), kind=note.kind, content=note.content or "",
@@ -157,6 +169,10 @@ def build_mcp_server(deps: Deps) -> FastMCP:
             vault_root=ctx.vault_root,
             refs_dir=ctx.refs_dir,
         )
+        if deps.librarian is not None:
+            from ..wikis.librarian import enqueue_after_ingest
+
+            enqueue_after_ingest(deps.librarian, wiki, summary, ctx.repos)
         return summary.as_dict()
 
     @mcp.tool()

@@ -1,1 +1,0 @@
-Neural networks are computational models inspired by biological brains. They consist of neurons connected by synapses.

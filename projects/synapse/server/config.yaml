@@ -10,8 +10,8 @@ vault:
 
 llm:
   provider: ollama
-  model: qwen3.5:4b-mlx
-  base_url: http://localhost:11434/v1
+  model: qwen3.8:27b-mlx
+  base_url: http://huntms-01.local:11434/v1
   max_tokens: 8000
 
 embeddings:

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { applyTheme, getTheme } from './lib/theme';
 import './index.css';
+import './desktop.css';
 
 applyTheme(getTheme()); // backstop for the inline pre-paint snippet in index.html
 

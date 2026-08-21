@@ -1,1 +1,0 @@
-FastAPI is a modern Python web framework for building APIs. It is built on Starlette for routing and Pydantic for data validation. Key features include automatic OpenAPI schema generation, dependency injection, async/await support, and high performance comparable to Node.js frameworks. FastAPI uses ASGI which allows handling many concurrent connections.
